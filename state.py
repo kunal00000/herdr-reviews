@@ -1,21 +1,14 @@
 """Shared private queue. Only a new request can schedule an automatic run."""
 
-import json
 import os
 import sqlite3
-import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-STATE = Path(
-    os.getenv(
-        "REVIEWS_STATE", Path.home() / "Library/Application Support/Herdr Reviews"
-    )
-)
-CONFIG = json.loads((ROOT / "config.json").read_text())
-SESSION = "reviews"
+STATE = Path(os.environ.get("REVIEWS_STATE", ROOT / ".state"))
+CONFIG = {}  # Populated once by the plugin after verifying the GitHub account.
 BUILTIN_PROMPT = (ROOT / "default-review.md").read_text().strip()
 
 
@@ -37,22 +30,6 @@ def save_prompt(value):
     temp = path.with_suffix(".tmp")
     temp.write_text(value.strip() + "\n")
     temp.replace(path)
-
-
-def run(*args, timeout=30, **kwargs):
-    p = subprocess.run(
-        args, capture_output=True, check=False, text=True, timeout=timeout, **kwargs
-    )
-    if p.returncode:
-        raise RuntimeError(
-            (p.stderr or p.stdout or f"{args[0]} exited {p.returncode}").strip()[-450:]
-        )
-    return p.stdout.strip()
-
-
-def herdr(*args):
-    out = run("herdr", "--session", SESSION, *args)
-    return json.loads(out)["result"] if out else {}
 
 
 def connect():

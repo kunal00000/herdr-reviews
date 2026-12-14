@@ -1,0 +1,36 @@
+id = "reviews"
+name = "Herdr Reviews"
+version = "0.2.0"
+min_herdr_version = "0.9.5"
+description = "Review GitHub pull requests with Codex in your workspace. Optional Slack DM intake."
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["uv", "sync", "--frozen", "--no-dev"]
+
+[[actions]]
+id = "open"
+title = "Open PR reviews"
+contexts = ["workspace"]
+command = [".venv/bin/python", "plugin.py", "open"]
+
+[[actions]]
+id = "setup"
+title = "Configure PR reviews"
+contexts = ["workspace"]
+command = [".venv/bin/python", "plugin.py", "configure"]
+
+[[panes]]
+id = "inbox"
+title = "Reviews"
+placement = "tab"
+command = [".venv/bin/python", "plugin.py", "inbox"]
+
+[[panes]]
+id = "setup"
+title = "Review settings"
+placement = "tab"
+command = [".venv/bin/python", "plugin.py", "setup"]
+
+[[startup]]
+command = [".venv/bin/python", "plugin.py", "restore"]

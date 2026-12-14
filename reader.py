@@ -21,6 +21,7 @@ from textual.widgets.option_list import Option
 
 from activity import ActivityView
 from avatars import author_heading, author_post
+from commands import OPEN
 from delivery import approval_blocker
 from dialogs import Action, clean
 from discussion import Prose, excerpt, short_title, thread_context, thread_label
@@ -423,7 +424,7 @@ class Reader(ModalScreen):
             thread_url = self.comments[self.positions["discussion"]].url
             if thread_url.startswith((url + "#", url + "/files#")):
                 url = thread_url
-        subprocess.Popen(["open", url])
+        subprocess.Popen([OPEN, url])
 
     def action_approve(self):
         if self.query_one("#approve", Action).disabled:

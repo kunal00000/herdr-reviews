@@ -4,8 +4,9 @@ import json
 import re
 import subprocess
 
+from commands import run
 from sources import lookup
-from state import CONFIG, run
+from state import CONFIG
 
 MODES = {"private": "Private", "draft": "Auto-draft", "post": "Auto-post"}
 

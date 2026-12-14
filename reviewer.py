@@ -9,10 +9,11 @@ from pathlib import Path
 
 from websockets.exceptions import WebSocketException
 
+from commands import run
 from conversations import review_turn
 from delivery import prepare, publish
 from sources import assigned, lookup
-from state import CONFIG, STATE, connect, run
+from state import CONFIG, STATE, connect
 
 
 def snapshot(repo, base, head):

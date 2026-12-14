@@ -19,10 +19,10 @@ from textual.containers import Vertical
 from textual.widgets import Static
 from textual_image.widget import Image as TerminalImage
 
+from commands import OPEN, run
 from dialogs import Action, clean
 from discussion import Prose
 from reader_data import ASSET
-from state import run
 
 MAX_BYTES = 6 * 1024 * 1024
 IMAGE_HOSTS = {
@@ -176,11 +176,11 @@ class Attachment(Vertical):
 
     def on_button_pressed(self, event):
         event.stop()
-        subprocess.Popen(["open", self.target])
+        subprocess.Popen([OPEN, self.target])
 
     def on_click(self, event):
         if isinstance(event.widget, TerminalImage):
-            subprocess.Popen(["open", self.url])
+            subprocess.Popen([OPEN, self.url])
 
     def on_unmount(self):
         if self.preview is not None:

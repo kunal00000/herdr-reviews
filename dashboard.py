@@ -23,6 +23,7 @@ from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
 from avatars import AuthorHeader, AuthorPost, Avatars, InboxList, author_heading
+from commands import OPEN
 from conversations import show_thread
 from delivery import MODES, approval_blocker, approve, publish
 from dialogs import Action, Confirm, PromptEditor, clean
@@ -1200,7 +1201,7 @@ class Dashboard(App):
         if row:
             subprocess.Popen(
                 [
-                    "open",
+                    OPEN,
                     f"https://github.com/{row['repo']}/pull/{row['number']}"
                     + ("/files" if row["delivery"] == "draft" else ""),
                 ]

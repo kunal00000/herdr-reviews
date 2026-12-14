@@ -10,8 +10,8 @@ from pathlib import Path
 
 from rich.cells import cell_len
 
+from commands import run
 from reviewer import snapshot
-from state import run
 
 ASSET = re.compile(r"https://github\.com/user-attachments/assets/([0-9a-fA-F-]{36})")
 

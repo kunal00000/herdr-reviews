@@ -1,30 +1,43 @@
 # Herdr Reviews
 
-Run `herdr session attach reviews`. The Inbox tab stays in this session. Each fresh review opens an interactive Codex tab in the same workspace. Follow-ups reuse the last completed review conversation. Up to two read-only Codex reviews run concurrently.
+Review GitHub pull requests in your current [Herdr](https://herdr.dev/) workspace. Browse diffs, read the conversation, and open interactive Codex reviews in adjacent tabs. Follow up in the same thread after a change, or start fresh. Reports stay private by default.
 
-## Install on macOS
+## Install
 
-Install Git, Xcode Command Line Tools, uv, Node.js, GitHub CLI, Herdr, Codex CLI and the Composio CLI with `listen` support. Authenticate GitHub CLI and Codex under your own account. This version expects a Slack connection in Composio and a Codex CLI login stored in `~/.codex/auth.json`.
+Use Herdr 0.9.5 or later on macOS or Linux. The Herdr server needs Git, [uv](https://docs.astral.sh/uv/), GitHub CLI (`gh`) and a recent Codex CLI with Unix socket support for `app-server` and `--remote` on its PATH. Linux uses `xdg-open` for browser links. The installer runs `uv sync --frozen --no-dev` to set up Python 3.13+ and dependencies.
 
-Clone the repository once in a stable location. Open the project directory and run
-
-```sh
-uv sync --frozen
-cp -n config.example.json config.json
-gh api user --jq .login
-```
-
-Edit `config.json` before starting. Set `login` to the GitHub login printed above and `repo` to the lowercase `owner/repository` you want to monitor. Fill in your Slack member ID, workspace ID and Composio connected account ID. Leave `local` empty or map the repository name to an absolute checkout path so Git can reuse local objects. Keep this file private.
-
-The following commands install per-user background services and open the inbox. Use one installation per macOS account because the services share a session name and local data directory.
+Sign in with `gh auth login` and `codex login` if needed. Reviews requires a file-based Codex login in `$CODEX_HOME/auth.json` (normally `~/.codex/auth.json`). From a shell inside your Herdr workspace run
 
 ```sh
-uv run manage.py start
-uv run manage.py status
-herdr session attach reviews
+herdr plugin install kunal00000/herdr-reviews
+herdr plugin action invoke reviews.open
 ```
 
-The first sync lists existing assignments for manual review. New requests can start Codex automatically. Reports are private by default. Check **Settings** before enabling GitHub drafts or posting.
+1. Check the detected GitHub login. Confirm the suggested repository or type `owner/repository`.
+2. Optionally enable Slack DM intake if the Composio CLI with `listen` support is installed. Supply your Slack member ID, Slack workspace ID and Composio connected account ID. GitHub works independently.
+3. Choose whether to reopen Reviews when this Herdr session starts. Save to open the inbox.
+
+The first sync lists existing review requests and your open PRs. Press **L** to include PRs older than four days. New direct requests automatically start Codex reviews, using your Codex quota. Press **M** to check model and delivery settings. Press **E** on a PR to customize the review prompt.
+
+**One inbox at a time.** Opening Reviews again focuses the existing tab in that session. Keep it open to receive requests. You can switch tabs or detach while the Herdr server continues running. Wait for reviews to finish before closing the inbox with **Ctrl+Q**. Closing it stops the watcher, the optional listener and the private Codex server, which can interrupt ongoing reviews and chats.
+
+## Configure and update
+
+Run `herdr plugin action invoke reviews.setup` to change repository, Slack settings or startup behavior. Close and reopen Reviews to apply changes. Each GitHub account and repository has its own history, prompt, first-sync baseline and delivery preferences. Switching back restores those settings.
+
+For advanced settings, `herdr plugin config-dir reviews` prints the directory containing `config.json`. The [example](config.example.json) shows the GitHub-only defaults. Set `limit` to the number of concurrent reviews. Optionally map the lowercase repository name in `local` to an absolute checkout path to reuse Git objects. Keep configuration and state private.
+
+You can bind **Open PR reviews** to an unused shortcut in your Herdr configuration. For example, if `prefix+r` is free, add
+
+```toml
+[[keys.command]]
+key = "prefix+r"
+type = "plugin_action"
+command = "reviews.open"
+description = "Open PR reviews"
+```
+
+Close the inbox before running `herdr plugin update reviews` or `herdr plugin uninstall reviews`. If you already run the older standalone version, stop its intake before switching to the plugin to prevent duplicate reviews. This plugin uses separate storage and does not migrate previous reports or change login services.
 
 ## Using the inbox
 
@@ -45,7 +58,7 @@ The list opens at full width. Click a PR, use ↑ or ↓ to change rows, or pres
 | E | Edit your default review prompt or ask Codex to suggest a prompt for the selected PR. |
 | R | **Review** or **Fresh review** starts an independent Codex conversation on the latest commit. |
 | F | **Follow up** opens the previous conversation, checks each old finding for a fix and reviews the full current diff for new issues. Available after a completed review. |
-| T | **Chat** opens the live Codex tab or reopens the saved thread. Type to steer the review or ask questions after it finishes. Use Herdr's Inbox tab to return. The left arrow inside Codex edits text normally. |
+| T | **Chat** opens the live Codex tab or reopens the saved thread. Type to steer the review or ask questions after it finishes. Use Herdr's Reviews tab to return. The left arrow inside Codex edits text normally. |
 | D | Preview a pending GitHub review. Y creates the draft. Use O to edit and submit it on GitHub. |
 | P | Preview a comment review under your GitHub account. Y publishes it immediately. |
 | M | **Settings** controls the review model, automatic delivery and repeat requests. Press 6 to choose a model from your Codex server, then → to select it. Save to apply it to future reviews. Choose Private (1), Auto-draft (2) or Auto-post (3). Select Follow up (4, default) or Start fresh (5). Save settings or press Y. |
@@ -80,36 +93,51 @@ The dashboard uses a charcoal palette based on VS Code Dark Modern. At startup i
 
 ## Review prompts
 
-The [default prompt](default-review.md) starts with what changed and why, checks behavior against intent, then looks for a simpler implementation. It asks for prioritized comments with concrete scenarios, impact and fixes. The chat opens with the PR number and the full review prompt selected when the review was queued. The runner supplies the pinned commits separately. It leaves the PR description out of both the agent input and the review directory. Follow-ups refer to the conversation history without copying earlier reports into the prompt.
+The [default prompt](default-review.md) starts with the intent of the change, checks behavior against intent, then looks for a simpler implementation. It asks for prioritized comments with concrete scenarios, impact and fixes. The chat opens with the PR number and the full review prompt selected when the review was queued. The runner supplies the pinned commits separately. It leaves the PR description out of both the agent input and the review directory. Follow-ups refer to the conversation history without copying earlier reports into the prompt.
 
 Select a PR and click **Prompt**. Edit the text directly. The arrow keys move the cursor in this editor. Use **Back** or Esc to discard changes.
 
 - **Suggest** (Ctrl+G) asks Codex for a draft using the current text, PR title and the first 60 changed filenames, statuses and line counts. Review or undo the suggestion before using it. Suggesting never queues a review or saves a new default.
 - **Run once**, **Fresh once** or **Follow up once** starts a private manual review with the edited prompt. Your saved default stays unchanged.
 - **Save default** (Ctrl+S) applies the current text to future manual and automatic reviews. Queued reviews keep their original instructions. **Saved** reloads your preference. **Built-in** loads [the original criteria](default-review.md). Save after choosing Built-in to reset your preference.
-- Custom defaults live in `~/Library/Application Support/Herdr Reviews/review-prompt.md`. The runner supplies the repo and commit range, fixed read-only rules, follow-up comparison instructions and Markdown headings for GitHub comments.
+- Custom defaults live in `review-prompt.md` under the active profile’s state directory. The runner supplies the repo and commit range, fixed read-only rules, follow-up comparison instructions and Markdown headings for GitHub comments.
 
 ## Requests
 
 - The inbox also lists your own open PRs, including drafts. Listing them never queues a review. Use **Mine** to review your changes manually.
 - On each GitHub sync the runner checks the state of tracked PRs. When a PR merges or closes, it moves to History. The runner closes its matching Codex panes, preserving unrelated splits and saved reports. Reviewer removal alone does not trigger pane cleanup.
 - Every minute, `gh` looks for open direct assignments to the configured GitHub account in the configured repository. A new reviewer request event can queue a review. The initial backlog stays manual. A push alone cannot queue a review. Team requests and mentions are outside this filter.
-- Composio listens for incoming one-to-one DMs in the configured Slack workspace. A bare PR link for that repository adds the PR to your inbox for manual review. Links to individual GitHub reviews (`#pullrequestreview-…`) are ignored even with an explicit ask. Other PR links in the same message are handled separately. Only a message containing both the PR link and an explicit request such as “could you review this?” or “PTAL” can start an automatic Slack review. This is a phrase filter. Unusual wording and asks split across messages can be missed. Bots, groups, edits, self-DMs, channels and other repositories are ignored.
+- When enabled, Composio listens for incoming one-to-one DMs in the configured Slack workspace. A bare PR link for that repository adds the PR to your inbox for manual review. Links to individual GitHub reviews (`#pullrequestreview-…`) are ignored even with an explicit ask. Other PR links in the same message are handled separately. Only a message containing both the PR link and an explicit request such as “could you review this?” or “PTAL” can start an automatic Slack review. This is a phrase filter. Unusual wording and asks split across messages can be missed. Bots, groups, edits, self-DMs, channels and other repositories are ignored.
 - Review requests for the same PR and head SHA share a run. A new request after a commit change schedules a new run. Closed PRs and drafts are skipped automatically. Use R to retry after errors.
 - The Codex process reads the merge-base diff and committed files from a private bare Git repository. The user's working tree stays untouched. These are static reviews. Codex does not build or run PR code. The runner tracks the exact review turn on a private Codex app server. Codex stays interactive after the report is saved. If you close the tab, Chat reopens the same conversation.
 
-## Operations
+## Data and availability
 
-The Mac must be awake, logged in and connected. GitHub catches up with still-open assignments. The Slack listener reconnects and replays locally received files, but DMs sent during downtime may be missed. Composio temporarily writes DM events under a private spool. The runner removes processed payloads and stores only event keys, PR identifiers and timestamps for matching requests. DM text is never included in the Codex prompt.
+The host must be running and connected. GitHub catches up with still-open assignments. The optional Slack listener reconnects and replays locally received files. DMs sent during downtime may be missed. Composio temporarily writes events to a private spool. Reviews removes processed payloads and stores matching event keys, PR identifiers and timestamps. DM text stays out of the Codex prompt.
 
-Three per-user LaunchAgents run the coordinator (`io.github.herdr-reviews`), named Herdr server (`io.github.herdr-reviews.session`) and Codex app server (`io.github.herdr-reviews.codex`). Codex uses a private Unix socket. The runner checks for the Inbox every 15 seconds. From this directory run
+Herdr provides the plugin configuration and state directories. The state directory contains a lock and a private Unix socket. Each profile stores its SQLite database, Git objects, reports, custom prompt, Codex home, server log and temporary events there. The private Codex home links to the existing CLI login. Reviews sends code to your configured Codex model and uses your GitHub credentials for GitHub actions. Only enable automatic posting if you want findings published under your account.
+
+## Extend the plugin
+
+Fork the repository, clone your fork and run these commands from the checkout. Use a separate Herdr profile or uninstall the GitHub copy first because both use the plugin ID `reviews`.
 
 ```sh
-.venv/bin/python manage.py status
-.venv/bin/python manage.py stop
-.venv/bin/python manage.py start
+uv sync --frozen
+uv run pytest -q
+uv run ruff check .
+herdr plugin link "$PWD" --enabled
+herdr plugin action invoke reviews.open
 ```
 
-Stop pauses intake and dispatch until restarted or the next login. It leaves the session and existing jobs running. To disable automatic startup permanently, stop the runner and move its plist out of `~/Library/LaunchAgents`. The session and Codex plists can also be unloaded and removed after the workers have finished.
+Close and reopen Reviews after Python changes. Run `herdr plugin unlink reviews` to remove the development link. Tests use disposable databases and mocked external writes.
 
-Configuration lives in ignored `config.json`. The SQLite database, cached Git objects, reports, Codex home, temporary events and service logs live under `~/Library/Application Support/Herdr Reviews/`. The Codex home links to the existing CLI login. The runner uses the existing `gh`, `composio`, `codex` and `herdr` installations. Preserve the virtual environment when moving this project or regenerate the launch agent paths. Run `uv sync --frozen`, `uv run pytest -q` and `uv run ruff check .` for development. Tests use disposable databases and mocked external writes.
+| To change | Start with |
+| --- | --- |
+| Herdr actions, tab entrypoints and startup | [herdr-plugin.toml](herdr-plugin.toml) and [plugin.py](plugin.py) |
+| Review criteria shared by a fork | [default-review.md](default-review.md) |
+| Incoming requests and deduplication | [sources.py](sources.py) and [state.py](state.py) |
+| Codex conversations and job execution | [conversations.py](conversations.py), [runner.py](runner.py) and [reviewer.py](reviewer.py) |
+| Inbox, PR reader and appearance | [dashboard.py](dashboard.py), [reader.py](reader.py) and [palette.py](palette.py) |
+| GitHub drafts, publishing and approvals | [delivery.py](delivery.py) |
+
+See [Herdr’s plugin guide](https://herdr.dev/tui/docs/plugins/) for manifest fields and action contexts.

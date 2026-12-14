@@ -10,6 +10,7 @@ import reviewer
 import runner
 import sources
 import state
+from commands import OPEN
 
 REPO = "example/project"
 URL = f"https://github.com/{REPO}/pull/47"
@@ -19,6 +20,8 @@ SLACK = {"userId": "UME", "teamId": "TTEST", "accountId": "test"}
 @pytest.fixture(autouse=True)
 def example_repo(monkeypatch):
     monkeypatch.setitem(state.CONFIG, "repo", REPO)
+    monkeypatch.setitem(state.CONFIG, "login", "reviewer")
+    monkeypatch.setitem(state.CONFIG, "limit", 2)
 
 
 @pytest.fixture
@@ -500,12 +503,13 @@ def test_closed_pane_reopens_exact_thread(db, monkeypatch):
         calls.append(args)
         if args[:2] == ("pane", "process-info"):
             return {"process_info": {"foreground_processes": [{"argv": ["zsh"]}]}}
-        if args[:2] == ("workspace", "list"):
-            return {"workspaces": [{"workspace_id": "w", "label": "reviews"}]}
+        if args[:2] == ("pane", "get"):
+            return {"pane": {"workspace_id": "w"}}
         if args[:2] == ("tab", "create"):
             return {"root_pane": {"pane_id": "new"}, "tab": {"tab_id": "live"}}
         return {}
 
+    monkeypatch.setenv("HERDR_PANE_ID", "inbox")
     monkeypatch.setattr(conversations, "herdr", fake)
     monkeypatch.setattr(
         conversations, "launch", lambda pane, thread: calls.append((pane, thread))
@@ -1535,6 +1539,7 @@ def test_activity_links_and_navigation(db, monkeypatch):
             await app.workers.wait_for_complete()
             assert await pilot.click("#more")
             assert await pilot.click("#beginning")
+            await pilot.pause()
             assert r.feed.scroll_y == 0
             assert calls == ["example/project/issues/47/timeline"]
             await pilot.press("slash")
@@ -1686,7 +1691,7 @@ def test_visible_pr_images_and_badge_buttons(db, monkeypatch):
                 patch.setattr(media.subprocess, "Popen", opened.append)
                 assert await pilot.click(link.query_one(media.PreviewButton))
                 await pilot.pause()
-                assert opened == [["open", "https://example.org/proof"]]
+                assert opened == [[OPEN, "https://example.org/proof"]]
                 r.feed.scroll_end(animate=False)
                 await pilot.pause()
                 await app.workers.wait_for_complete()
@@ -1695,7 +1700,7 @@ def test_visible_pr_images_and_badge_buttons(db, monkeypatch):
                 assert shot.preview.image and shot.preview.region.height > 0
                 assert await pilot.click(shot.preview)
                 await pilot.pause()
-                assert opened[-1] == ["open", url]
+                assert opened[-1] == [OPEN, url]
             await pilot.press("right")
             await app.workers.wait_for_complete()
             await pilot.pause()

@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
 
-from state import CONFIG, STATE, connect, health, record, request, run
+from commands import run, stop_process
+from state import CONFIG, STATE, connect, health, record, request
 
 MERGE_FIELDS = """mergeStateStatus mergeable reviewDecision totalCommentsCount
     statusCheckRollup{state} viewerLatestReview{state commit{oid}}"""
@@ -358,13 +359,29 @@ def ingest(db, path):
     path.unlink()
 
 
-def listen():
+def event_lines(stream, stop):
+    # The CLI can stay silent for hours. Check for shutdown between reads.
+    os.set_blocking(stream.fileno(), False)
+    buffer = b""
+    while not stop.is_set():
+        chunk = stream.read(65536)
+        if chunk is None:
+            stop.wait(0.25)
+            continue
+        if not chunk:
+            break
+        *lines, buffer = (buffer + chunk).split(b"\n")
+        for line in lines:
+            yield line.decode(errors="replace")
+
+
+def listen(stop):
     db = connect()
     spool = STATE / "spool"
     directory = spool / "composio/triggers" / TRIGGER
     directory.mkdir(exist_ok=True, parents=True)
     delay = 3
-    while True:
+    while not stop.is_set():
         health(db, "slack", "connecting")
         child = None
         try:
@@ -384,9 +401,8 @@ def listen():
                 env=dict(os.environ, TMPDIR=str(spool)),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
             )
-            for line in child.stdout:
+            for line in event_lines(child.stdout, stop):
                 if line.startswith("listening for events "):
                     health(db, "slack", "listening")
                     delay = 3
@@ -396,7 +412,8 @@ def listen():
                         "-payload.json"
                     ):
                         ingest(db, path)
-            health(db, "slack", f"disconnected · exit {child.wait()}")
+            if not stop.is_set():
+                health(db, "slack", "disconnected")
         except (
             RuntimeError,
             ValueError,
@@ -408,12 +425,8 @@ def listen():
         ) as error:
             health(db, "slack", type(error).__name__)
         finally:
-            if child and child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
-        time.sleep(delay)
+            if child:
+                stop_process(child)
+                child.stdout.close()
+        stop.wait(delay)
         delay = min(120, delay * 2)

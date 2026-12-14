@@ -1,73 +1,56 @@
-"""Keep the inbox open and dispatch queued jobs into dedicated tabs."""
+"""Run intake, review jobs and the Codex server for the lifetime of the inbox."""
 
-import fcntl
-import shlex
+import os
 import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import closing, contextmanager
+from pathlib import Path
 
-from conversations import close_finished_panes
+from commands import stop_process
+from conversations import HOME, SOCKET, close_finished_panes
 from reviewer import review
 from sources import listen, refresh_lifecycle, resolve, sync
-from state import CONFIG, ROOT, STATE, connect, health, herdr
-
-PYTHON = str(ROOT / ".venv/bin/python")
-DASHBOARD = str(ROOT / "dashboard.py")
+from state import CONFIG, STATE, connect, health
 
 
-def foreground(pane):
-    info = herdr("pane", "process-info", "--pane", pane)["process_info"]
-    return [
-        p["argv"] for p in info["foreground_processes"] if p["pid"] != info["shell_pid"]
-    ]
-
-
-def ensure_dashboard():
-    workspace = next(
-        (
-            w
-            for w in herdr("workspace", "list")["workspaces"]
-            if w["label"] == "reviews"
-        ),
-        None,
-    )
-    if workspace:
-        wid = workspace["workspace_id"]
-        tabs = herdr("tab", "list", "--workspace", wid)["tabs"]
-        inbox = {t["tab_id"] for t in tabs if t["label"] == "Inbox"}
-        panes = herdr("pane", "list", "--workspace", wid)["panes"]
-        for p in panes:
-            if p["tab_id"] not in inbox:
-                continue
-            commands = foreground(p["pane_id"])
-            if any(DASHBOARD in args for args in commands):
-                return wid
-            if not commands and p.get("cwd") == str(ROOT):
-                pane = p["pane_id"]
-                break
-        else:
-            created = herdr(
-                "tab",
-                "create",
-                "--workspace",
-                wid,
-                "--label",
-                "Inbox",
-                "--cwd",
-                ROOT,
-                "--no-focus",
-            )
-            pane = created["root_pane"]["pane_id"]
-    else:
-        created = herdr(
-            "workspace", "create", "--label", "reviews", "--cwd", ROOT, "--no-focus"
+@contextmanager
+def codex_server():
+    HOME.mkdir(parents=True, exist_ok=True)
+    auth = HOME / "auth.json"
+    source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
+    if auth.is_symlink() and auth.readlink() != source:
+        auth.unlink()
+    if not auth.exists():
+        auth.symlink_to(source)
+    config = HOME / "config.toml"
+    if not config.exists():
+        config.write_text(
+            'sandbox_mode = "read-only"\napproval_policy = "never"\n'
+            'check_for_update_on_startup = false\ncli_auth_credentials_store = "file"\n'
         )
-        wid = created["workspace"]["workspace_id"]
-        pane = created["root_pane"]["pane_id"]
-        herdr("tab", "rename", created["tab"]["tab_id"], "Inbox")
-    herdr("pane", "run", pane, shlex.join([PYTHON, DASHBOARD]))
-    return wid
+    # Only the inbox holding the plugin lock may replace a stale socket.
+    SOCKET.unlink(missing_ok=True)
+    with (STATE / "codex.log").open("w") as log:
+        server = subprocess.Popen(
+            ["codex", "app-server", "--listen", f"unix://{SOCKET}"],
+            env=dict(os.environ, CODEX_HOME=str(HOME)),
+            process_group=0,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while not SOCKET.is_socket():
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"Codex server failed to start. See {log.name}")
+                time.sleep(0.1)
+            yield server
+        finally:
+            stop_process(server)
+            SOCKET.unlink(missing_ok=True)
 
 
 def fail(db, run_id, message):
@@ -111,13 +94,11 @@ def dispatch(db, workers):
         workers[run_id] = worker
 
 
-def poll():
+def repeat(stop, name, seconds, work):
     db = connect()
-    while True:
+    while not stop.is_set():
         try:
-            sync(db)
-            refresh_lifecycle(db)
-            close_finished_panes(db)
+            work(db)
         except (
             RuntimeError,
             ValueError,
@@ -126,38 +107,50 @@ def poll():
             sqlite3.Error,
             subprocess.SubprocessError,
         ) as error:
-            health(db, "github", "error · " + str(error)[:120])
-        time.sleep(60)
+            health(db, name, "error · " + str(error)[:160])
+        stop.wait(seconds)
 
 
-def main():
-    db = connect()
-    lock = (STATE / "runner.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    for target in (poll, listen):
-        threading.Thread(target=target, daemon=True).start()
+def poll(db):
+    sync(db)
+    refresh_lifecycle(db)
+    close_finished_panes(db)
+
+
+def run_inbox():
+    from dashboard import Dashboard
+
+    stop = threading.Event()
     workers = {}
-    refresh = 0
-    while True:
+
+    def process(db):
+        if server.poll() is not None:
+            raise RuntimeError("Codex stopped. Reopen Reviews.")
+        resolve(db)
+        dispatch(db, workers)
+        health(db, "runner", "online")
+
+    with codex_server() as server:
+        # Finish first-run schema setup before the UI and worker connections race.
+        with closing(connect()) as db:
+            health(db, "slack", "connecting" if CONFIG.get("slack") else "off")
+        tasks = [
+            threading.Thread(
+                target=repeat, args=(stop, "github", 60, poll), daemon=True
+            ),
+            threading.Thread(
+                target=repeat, args=(stop, "runner", 3, process), daemon=True
+            ),
+        ]
+        listener = None
+        if CONFIG.get("slack"):
+            listener = threading.Thread(target=listen, args=(stop,), daemon=True)
+            tasks.append(listener)
+        for task in tasks:
+            task.start()
         try:
-            if time.time() >= refresh:
-                ensure_dashboard()
-                refresh = time.time() + 15
-            resolve(db)
-            dispatch(db, workers)
-            health(db, "runner", "online")
-        except (
-            RuntimeError,
-            ValueError,
-            KeyError,
-            OSError,
-            sqlite3.Error,
-            subprocess.SubprocessError,
-        ) as error:
-            health(db, "runner", "error · " + str(error)[:180])
-            refresh = 0
-        time.sleep(3)
-
-
-if __name__ == "__main__":
-    main()
+            Dashboard().run()
+        finally:
+            stop.set()
+            if listener:
+                listener.join(timeout=6)
