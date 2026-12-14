@@ -140,7 +140,7 @@ def sync(db):
     health(db, "github", f"{len(pulls)} assigned · {len(mine)} mine")
 
 
-def refresh_lifecycle(db):
+def refresh_lifecycle(db, *, include_history=False):
     # Leaving the reviewer list can mean an assignment was removed. Only the
     # PR itself can tell us whether it is safe to retire its review panes.
     repo = CONFIG["repo"]
@@ -150,7 +150,7 @@ def refresh_lifecycle(db):
         for r in db.execute(
             """SELECT number FROM pulls
             WHERE repo=? AND (
-                github_updated IS NULL OR (
+                ? OR github_updated IS NULL OR (
                     lifecycle='OPEN' AND (
                         archived=0 OR EXISTS(
                             SELECT 1 FROM runs r WHERE r.repo=pulls.repo
@@ -159,13 +159,13 @@ def refresh_lifecycle(db):
                     )
                 )
             )""",
-            (repo,),
+            (repo, include_history),
         )
     ]
     for start in range(0, len(numbers), 50):
         batch = numbers[start : start + 50]
         fields = " ".join(
-            f"pr{n}:pullRequest(number:{n}){{state headRefOid isDraft createdAt updatedAt {MERGE_FIELDS}}}"
+            f"pr{n}:pullRequest(number:{n}){{state title author{{login}} headRefOid baseRefOid isDraft createdAt updatedAt {MERGE_FIELDS}}}"
             for n in batch
         )
         query = (
@@ -197,7 +197,8 @@ def refresh_lifecycle(db):
                 db.execute(
                     """UPDATE pulls SET lifecycle=?,draft=?,head=?,created=?,github_updated=?,
                     merge_state=?,checks=?,decision=?,my_review=?,comment_count=?,
-                    archived=CASE WHEN ? THEN 1 ELSE archived END WHERE repo=? AND number=?""",
+                    title=coalesce(?,title),author=coalesce(?,author),base=coalesce(?,base),
+                    archived=CASE WHEN ? THEN 1 WHEN lifecycle!='OPEN' THEN 0 ELSE archived END WHERE repo=? AND number=?""",
                     (
                         pr["state"],
                         pr["isDraft"],
@@ -209,6 +210,9 @@ def refresh_lifecycle(db):
                         pr.get("reviewDecision"),
                         mine,
                         pr.get("totalCommentsCount"),
+                        pr.get("title"),
+                        (pr.get("author") or {}).get("login"),
+                        pr.get("baseRefOid"),
                         closed,
                         repo,
                         n,

@@ -59,15 +59,18 @@ The list opens at full width. Click a PR, use ↑ or ↓ to change rows, or pres
 | R | **Review** or **Fresh review** starts an independent Codex conversation on the latest commit. |
 | F | **Follow up** opens the previous conversation, checks each old finding for a fix and reviews the full current diff for new issues. Available after a completed review. |
 | T | **Chat** opens the live Codex tab or reopens the saved thread. Type to steer the review or ask questions after it finishes. Use Herdr's Reviews tab to return. The left arrow inside Codex edits text normally. |
-| D | Preview a pending GitHub review. Y creates the draft. Use O to edit and submit it on GitHub. |
-| P | Preview a comment review under your GitHub account. Y publishes it immediately. |
+| Ctrl+R | **Refresh** syncs requests, PR details, merge status and pending reviews with GitHub, including history. |
+| D | Preview a pending GitHub review. Y creates the draft. Use O to edit it on GitHub. |
+| P | **Post** previews the current GitHub draft or a private report. Y publishes it as a comment review. |
 | M | **Settings** controls the review model, automatic delivery and repeat requests. Press 6 to choose a model from your Codex server, then → to select it. Save to apply it to future reviews. Choose Private (1), Auto-draft (2) or Auto-post (3). Select Follow up (4, default) or Start fresh (5). Save settings or press Y. |
 | O | Open the PR on GitHub. |
 | A / H | Archive or restore the selected PR / toggle archived history. |
 
-Manual runs stay private. Automatic delivery defaults to private. Follow-up reports include the status of previous findings. Only current issues get inline comments. Chat after a review never changes the saved report or initiates publishing. Reports with no findings stay private under either automatic delivery mode. GitHub actions use the reviewed head SHA and check the latest head, PR state, existing pending reviews and previous submissions. A pending review must be finished on GitHub. Findings are attached to added lines when possible. Other findings go in the review body. Automatic reviews never approve, request changes, merge or reply on Slack.
+For stacked changes, fresh and follow-up reviews use the full chain of open parent and dependent PRs in the same repository. Reviews matches branches and commits, fetches their revisions for offline inspection and scopes findings to the selected PR. The prompt contains no PR descriptions. If stack lookup fails, Codex is asked to note that limitation.
 
-**Approve** is available from the inbox and reader. It sends only an approval for the commit shown in the confirmation. It leaves saved comments private and never merges the PR. It checks GitHub again before submitting and stops on changed commits, closed PRs, drafts, your own PRs, pending reviews or duplicate approvals. Finish pending reviews on GitHub first.
+Manual runs stay private. Automatic delivery defaults to private. Follow-up reports include the status of previous findings. Only current issues get inline comments. Chat after a review never changes the saved report or initiates publishing. Reports with no findings stay private under either automatic delivery mode. GitHub actions use the reviewed head SHA and check the latest head, PR state, existing pending reviews and previous submissions. Post rechecks the draft against your preview before submitting. Use GitHub to finish a draft that Reviews cannot match. Findings are attached to added lines when possible. Other findings go in the review body. Automatic reviews never approve, request changes, merge or reply on Slack.
+
+**Approve** is available from the inbox and reader. It sends only an approval for the commit shown in the confirmation. It leaves saved comments private and never merges the PR. It checks GitHub again before submitting and stops on changed commits, closed PRs, drafts, your own PRs, pending reviews or duplicate approvals. Finish pending reviews first.
 
 ## Reading a PR
 

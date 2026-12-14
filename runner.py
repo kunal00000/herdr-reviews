@@ -10,6 +10,7 @@ from pathlib import Path
 
 from commands import stop_process
 from conversations import HOME, SOCKET, close_finished_panes
+from delivery import refresh_drafts
 from reviewer import review
 from sources import listen, refresh_lifecycle, resolve, sync
 from state import CONFIG, STATE, connect, health
@@ -111,10 +112,21 @@ def repeat(stop, name, seconds, work):
         stop.wait(seconds)
 
 
-def poll(db):
-    sync(db)
-    refresh_lifecycle(db)
-    close_finished_panes(db)
+# The timer and the manual refresh share one GitHub polling cycle at a time.
+poll_lock = threading.Lock()
+
+
+def poll(db, *, include_history=False):
+    with poll_lock:
+        sync(db)
+        refresh_lifecycle(db, include_history=include_history)
+        close_finished_panes(db)
+        refresh_drafts(db, include_history=include_history)
+
+
+def refresh_now():
+    with closing(connect()) as db:
+        poll(db, include_history=True)
 
 
 def run_inbox():

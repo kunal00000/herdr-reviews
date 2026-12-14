@@ -274,6 +274,7 @@ def test_stale_or_pending_blocks_delivery(db, monkeypatch):
     pr = pull()
     monkeypatch.setattr(delivery, "lookup", lambda *args: pr)
     pr["headRefOid"] = "b" * 40
+    monkeypatch.setattr(delivery, "run", lambda *args: "[[]]")
     with pytest.raises(RuntimeError, match="changed"):
         delivery.publish(db, 1, "post")
     pr["headRefOid"] = "a" * 40
@@ -314,7 +315,8 @@ def test_confirmations(db, monkeypatch):
     ready(db)
     writes = []
 
-    def send(run_id, mode):
+    def send(run_id, mode, draft):
+        assert draft is None
         writes.append((run_id, mode))
         return "posted"
 
@@ -750,7 +752,8 @@ def test_review_shows_full_prompt_without_pr_description(
     monkeypatch.setattr(conversations, "Codex", lambda: rpc)
     monkeypatch.setattr(conversations, "show_thread", lambda *args: None)
     monkeypatch.setattr(conversations, "run", lambda *args: "git")
-    conversations.review_turn(db, row, "cache", "base", tmp_path)
+    stack = "Related open PRs\n#48 on #47: base...head" if custom else ""
+    conversations.review_turn(db, row, "cache", "base", tmp_path, stack=stack)
     turn = rpc.__enter__.return_value.call.call_args
     assert turn.args == ("turn/start",)
     assert turn.kwargs.get("model") == ("chosen-model" if follow else None)
@@ -769,6 +772,9 @@ def test_review_shows_full_prompt_without_pr_description(
     revisions = turn.kwargs["additionalContext"]["review"]["value"]
     assert pr["headRefOid"] in revisions and "BASE is base" in revisions
     assert pr["headRefOid"] not in text
+    assert ("read the full stack first" in text) == bool(stack)
+    assert ("#48 on #47" in revisions) == bool(stack)
+    assert "#48" not in text
     calls = str(rpc.call.call_args_list)
     assert "PR intent" not in calls and "One issue" not in calls
     assert not (tmp_path / "pr.json").exists()
@@ -1910,3 +1916,298 @@ def test_inbox_portraits_keep_headers_clickable_and_one_line(db, monkeypatch):
             assert table.virtual_size.height == 4
 
     asyncio.run(check())
+
+
+def pending_fixture(db, monkeypatch):
+    import delivery
+
+    ready(db)
+    head = pull()["headRefOid"]
+    review = {
+        "id": 49,
+        "state": "PENDING",
+        "commit_id": head,
+        "body": f"Updated summary\n\n<!-- herdr-reviews:{head} -->",
+        "user": {"login": state.CONFIG["login"]},
+    }
+    comment = {"id": 3, "path": "code.py", "position": 3, "body": "Edited inline note"}
+    monkeypatch.setattr(delivery, "lookup", lambda *_: pull())
+    monkeypatch.setattr(
+        delivery,
+        "pages",
+        lambda url: [comment] if url.endswith("/comments") else [review],
+    )
+    with db:
+        db.execute("UPDATE deliveries SET state='draft'")
+    return review, comment
+
+
+@pytest.mark.parametrize("width,button", [(82, "#small-post"), (150, "#post")])
+def test_post_pending_previews_current_draft_and_submits_once(
+    db, monkeypatch, width, button
+):
+    import delivery
+    from dialogs import Confirm
+
+    review, comment = pending_fixture(db, monkeypatch)
+    writes = []
+
+    def submit(endpoint, payload):
+        writes.append((endpoint, payload))
+        return {**review, "state": "COMMENTED"}
+
+    monkeypatch.setattr(delivery, "submit", submit)
+
+    async def check():
+        app = dashboard.Dashboard()
+        async with app.run_test(size=(width, 33)) as pilot:
+            assert await pilot.click(button)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, Confirm)
+            assert (
+                "Updated summary" in app.screen.preview
+                and comment["body"] in app.screen.preview
+            )
+            assert "herdr-reviews:" not in app.screen.preview
+            await pilot.press("left")
+            assert not writes and state.inbox(db)[0]["delivery"] == "draft"
+            await pilot.press("p")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, Confirm)
+            await pilot.press("y")
+            await app.workers.wait_for_complete()
+            assert writes == [
+                (
+                    f"repos/{REPO}/pulls/47/reviews/49/events",
+                    {"event": "COMMENT", "body": review["body"]},
+                )
+            ]
+            assert state.inbox(db)[0]["delivery"] == "posted"
+            assert not app.query_one(button).display
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "id",
+        "commit",
+        "comment",
+        "summary",
+        "submitted",
+        "author",
+        "new_head",
+        "missing",
+    ],
+)
+def test_changed_or_foreign_draft_cannot_be_sent(db, monkeypatch, change):
+    import delivery
+
+    review, comment = pending_fixture(db, monkeypatch)
+    delivery.refresh_drafts(db)
+    row = state.inbox(db)[0]
+    assert row["review_id"] == 49
+    draft = delivery.pending_draft(row)
+    monkeypatch.setattr(
+        delivery, "submit", lambda *_: pytest.fail("Unexpected submission")
+    )
+    if change == "id":
+        review["id"] = 50
+    if change == "commit":
+        review["commit_id"] = "c" * 40
+    if change == "comment":
+        comment["body"] = "new text"
+    if change == "summary":
+        review["body"] = "new body"
+    if change == "submitted":
+        review["state"] = "COMMENTED"
+    if change == "author":
+        review["user"]["login"] = "other"
+    if change == "new_head":
+        monkeypatch.setattr(
+            delivery, "lookup", lambda *_: dict(pull(), headRefOid="c" * 40)
+        )
+    if change == "missing":
+        monkeypatch.setattr(delivery, "pages", lambda _: [])
+    with pytest.raises(RuntimeError):
+        delivery.publish(db, 1, "post", draft)
+    with pytest.raises(ValueError):
+        delivery.publish(db, 1, "post")
+    assert state.inbox(db)[0]["delivery"] == "draft"
+
+
+def test_github_sync_tracks_review_id_after_marker_removed(db, monkeypatch):
+    import delivery
+
+    review, _ = pending_fixture(db, monkeypatch)
+    with db:
+        db.execute("UPDATE deliveries SET state='private'")
+    monkeypatch.setattr(delivery, "my_reviews", lambda _: [])
+    monkeypatch.setattr(delivery, "submit", lambda *_: review)
+    assert delivery.publish(db, 1, "draft") == "draft"
+    assert state.inbox(db)[0]["review_id"] == 49
+    review.update(state="COMMENTED", body="")
+    monkeypatch.setattr(delivery, "my_reviews", lambda _: [review])
+    delivery.refresh_drafts(db)
+    assert state.inbox(db)[0]["delivery"] == "posted"
+
+
+def test_legacy_submission_requires_matching_inline_comments(db, monkeypatch):
+    import delivery
+
+    review, comment = pending_fixture(db, monkeypatch)
+    review.update(state="COMMENTED", body="", submitted_at="2026-01-01T00:00:00Z")
+    with db:
+        db.execute(
+            "UPDATE deliveries SET payload=?",
+            (json.dumps({"comments": [dict(comment, body="other")]}),),
+        )
+    delivery.refresh_drafts(db)
+    assert state.inbox(db)[0]["delivery"] == "unverified"
+    comment["body"] = "other"
+    delivery.refresh_drafts(db)
+    row = state.inbox(db)[0]
+    assert (row["delivery"], row["review_id"]) == ("posted", 49)
+
+
+def test_refresh_button_and_shortcut_preserve_selection(db, monkeypatch):
+    ready(db)
+    calls = []
+
+    def refresh():
+        calls.append("sync")
+        other = state.connect()
+        with other:
+            other.execute(
+                "UPDATE pulls SET title=?,merge_state='CLEAN' WHERE number=47",
+                (f"new {len(calls)}",),
+            )
+        other.close()
+
+    monkeypatch.setattr(dashboard, "refresh_now", refresh)
+
+    async def check():
+        app = dashboard.Dashboard()
+        async with app.run_test(size=(90, 32)) as pilot:
+            await pilot.press("right")
+            app.comment_cache["stale"] = []
+            assert await pilot.click("#sync")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.selected()["title"] == "new 1" and app.screen.has_class(
+                "preview"
+            )
+            assert "stale" not in app.comment_cache
+            await pilot.press("ctrl+r")
+            await app.workers.wait_for_complete()
+            assert app.selected()["title"] == "new 2"
+            assert not app.query_one("#sync").disabled
+
+    asyncio.run(check())
+
+
+def test_chat_recognizes_migrated_socket_only_for_same_thread(tmp_path, monkeypatch):
+    import conversations
+
+    socket = tmp_path / "codex.sock"
+    alias = tmp_path / "old.sock"
+    alias.symlink_to(socket)
+    monkeypatch.setattr(conversations, "SOCKET", socket)
+    argv = ["codex", "--remote", f"unix://{alias}", "resume", "abc"]
+    monkeypatch.setattr(
+        conversations,
+        "herdr",
+        lambda *_: {"process_info": {"foreground_processes": [{"argv": argv}]}},
+    )
+    assert conversations.owns_pane("pane", "abc")
+    assert not conversations.owns_pane("pane", "def")
+    alias.unlink()
+    assert not conversations.owns_pane("pane", "abc")
+
+
+def test_stack_uses_only_connected_open_branches_at_pinned_revisions(monkeypatch):
+    def pr(number, base, head, fork=False):
+        return {
+            "number": number,
+            "baseRefName": base,
+            "headRefName": head,
+            "baseRefOid": base + "-oid",
+            "headRefOid": head + "-oid",
+            "isCrossRepository": fork,
+        }
+
+    def page(*pulls):
+        return {
+            "data": {
+                "repository": {
+                    "defaultBranchRef": {"name": "trunk"},
+                    "pullRequests": {"nodes": pulls},
+                }
+            }
+        }
+
+    pages = [
+        page(
+            pr(1, "release", "trunk"),
+            pr(2, "trunk", "a"),
+            pr(3, "a", "b"),
+            pr(4, "a", "sibling"),
+        ),
+        page(
+            pr(5, "b", "c"),
+            pr(6, "c", "d"),
+            pr(7, "b", "fork", True),
+            dict(pr(8, "b", "unrelated"), baseRefOid="old"),
+            pr(9, "trunk", "solo"),
+        ),
+    ]
+    monkeypatch.setattr(reviewer, "run", lambda *args: json.dumps(pages))
+    fetched = []
+    monkeypatch.setattr(
+        reviewer, "fetch_commits", lambda cache, repo, *oids: fetched.extend(oids)
+    )
+    row = {"repo": REPO, "number": 3, "base": "a-oid", "head": "b-oid"}
+    result = reviewer.stack_revisions(row, "cache")
+    assert result.splitlines()[1:] == [
+        "#2: trunk-oid...a-oid",
+        "#3 on #2: a-oid...b-oid",
+        "#5 on #3: b-oid...c-oid",
+        "#6 on #5: c-oid...d-oid",
+    ]
+    assert fetched == ["a-oid", "b-oid", "c-oid", "d-oid", "trunk-oid"]
+    assert reviewer.stack_revisions(dict(row, number=9), "cache") == ""
+    with pytest.raises(ValueError, match="Stack has moved"):
+        reviewer.stack_revisions(dict(row, head="old"), "cache")
+
+
+def test_stack_lookup_failure_keeps_review_available(monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError("GitHub unavailable")
+
+    monkeypatch.setattr(reviewer, "stack_revisions", unavailable)
+    monkeypatch.setattr(reviewer, "review_turn", lambda *args, stack: stack)
+    result = reviewer.codex(None, {"id": 1, "turn_id": None}, "cache", "base")
+    assert "Stack lookup failed" in result["summary"]
+
+
+def test_refresh_checks_history_and_restores_reopened_pull(db, monkeypatch):
+    ready(db)
+    with db:
+        db.execute("UPDATE pulls SET lifecycle='CLOSED', archived=1")
+    pr = dict(
+        pull(), title="Reopened", author={"login": "another"}, baseRefOid="d" * 40
+    )
+    monkeypatch.setattr(sources, "github", lambda *args: {"repository": {"pr47": pr}})
+    monkeypatch.setattr(runner, "sync", lambda db: None)
+    runner.poll(db)
+    assert not state.inbox(db)
+    runner.refresh_now()
+    row = state.inbox(db)[0]
+    assert (row["title"], row["author"], row["base"]) == (
+        "Reopened",
+        "another",
+        "d" * 40,
+    )

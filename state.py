@@ -54,7 +54,7 @@ def connect():
             run_id INTEGER PRIMARY KEY, payload TEXT, state TEXT DEFAULT 'private',error TEXT);
         CREATE INDEX IF NOT EXISTS by_pull ON runs(repo, number, head);
     """)
-    if db.execute("PRAGMA user_version").fetchone()[0] < 7:
+    if db.execute("PRAGMA user_version").fetchone()[0] < 8:
         with db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -89,7 +89,9 @@ def connect():
                 db.execute("ALTER TABLE pulls ADD COLUMN decision TEXT")
                 db.execute("ALTER TABLE pulls ADD COLUMN my_review TEXT")
                 db.execute("ALTER TABLE pulls ADD COLUMN comment_count INTEGER")
-                db.execute("PRAGMA user_version=7")
+            if version < 8:
+                db.execute("ALTER TABLE deliveries ADD COLUMN review_id INTEGER")
+                db.execute("PRAGMA user_version=8")
     return db
 
 
@@ -200,7 +202,7 @@ def inbox(db, archived=False):
         """SELECT p.*,r.id,r.tab,r.pane,r.report,r.error,r.head AS reviewed,r.parent_id,r.thread_id,
         (SELECT max(id) FROM runs WHERE repo=p.repo AND number=p.number
           AND status='ready' AND thread_id IS NOT NULL) AS prior_id,
-        d.state AS delivery,d.error AS delivery_error,
+        d.state AS delivery,d.error AS delivery_error,d.review_id,
         coalesce(json_array_length(d.payload,'$.comments'),0) AS findings,
         CASE WHEN r.id IS NULL THEN 'waiting'
              WHEN p.head!=r.head AND r.status='ready' THEN 'changed'

@@ -30,6 +30,12 @@ def snapshot(repo, base, head):
                 cwd=local,
             )
             (cache / "objects/info/alternates").write_text(common + "/objects\n")
+    fetch_commits(cache, repo, base, head)
+    merge_base = run("git", "merge-base", base, head, cwd=cache)
+    return cache, merge_base
+
+
+def fetch_commits(cache, repo, *commits):
     # Fetch immutable object IDs. Never run hooks, builds or filters from the PR.
     run(
         "git",
@@ -42,14 +48,80 @@ def snapshot(repo, base, head):
         "--no-write-fetch-head",
         "--no-auto-maintenance",
         f"https://github.com/{repo}.git",
-        base,
-        head,
+        *commits,
         cwd=cache,
         timeout=420,
         env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
     )
-    merge_base = run("git", "merge-base", base, head, cwd=cache)
-    return cache, merge_base
+
+
+def stack_revisions(row, cache):
+    """Find ancestors and descendants, excluding siblings and release branches."""
+    repo, number = row["repo"], row["number"]
+    owner, name = repo.split("/")
+    query = """query($owner:String!, $name:String!, $endCursor:String) {
+      repository(owner:$owner,name:$name) {
+        defaultBranchRef{name}
+        pullRequests(states:OPEN, first:100, after:$endCursor){
+          pageInfo {hasNextPage endCursor}
+          nodes {number baseRefName headRefName baseRefOid headRefOid isCrossRepository}
+        }
+      }
+    }"""
+    raw = run(
+        "gh",
+        "api",
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-f",
+        "query=" + query,
+        "-f",
+        "owner=" + owner,
+        "-f",
+        "name=" + name,
+    )
+    pulls = {}
+    for page in json.loads(raw):
+        project = page["data"]["repository"]
+        default = project["defaultBranchRef"]["name"]
+        for pr in project["pullRequests"]["nodes"]:
+            if not pr["isCrossRepository"] and pr["headRefName"] != default:
+                pulls[pr["number"]] = pr
+    if number not in pulls:
+        return ""
+    # Match both branch and revision. A shared trunk or a reused branch name
+    # must not turn all open PRs into one stack.
+    heads = {(pr["headRefName"], pr["headRefOid"]): n for n, pr in pulls.items()}
+    parents = {
+        n: heads.get((pr["baseRefName"], pr["baseRefOid"])) for n, pr in pulls.items()
+    }
+    related = {number}
+    current = number
+    while (parent := parents.get(current)) and parent not in related:
+        related.add(parent)
+        current = parent
+    queue = [number]
+    for current in queue:
+        for child, parent in parents.items():
+            if parent == current and child not in related:
+                related.add(child)
+                queue.append(child)
+    if len(related) == 1:
+        return ""
+    target = pulls[number]
+    if target["headRefOid"] != row["head"] or target["baseRefOid"] != row["base"]:
+        raise ValueError("Stack has moved since this review was queued")
+    commits = set()
+    ranges = []
+    for n in sorted(related):
+        pr = pulls[n]
+        base, head = pr["baseRefOid"], pr["headRefOid"]
+        commits.update((base, head))
+        parent = f" on #{parents[n]}" if parents[n] in related else ""
+        ranges.append(f"#{n}{parent}: {base}...{head}")
+    fetch_commits(cache, repo, *sorted(commits))
+    return "Related open PRs (git diff ranges, for context only)\n" + "\n".join(ranges)
 
 
 def parse_report(text):
@@ -88,7 +160,20 @@ def parse_report(text):
 
 def codex(db, row, cache, base):
     job = STATE / "reports" / str(row["id"])
-    text = review_turn(db, row, cache, base, job)
+    stack = ""
+    if not row["turn_id"]:
+        try:
+            stack = stack_revisions(row, cache)
+        except (
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OSError,
+            subprocess.SubprocessError,
+        ):
+            stack = "Stack lookup failed. State this limitation and review the pinned PR independently."
+    text = review_turn(db, row, cache, base, job, stack=stack)
     try:
         return parse_report(text)
     except ValueError:

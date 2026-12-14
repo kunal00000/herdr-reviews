@@ -1,6 +1,7 @@
 """The Reviews inbox inside Herdr."""
 
 import asyncio
+import sqlite3
 import subprocess
 import time
 import tomllib
@@ -25,13 +26,14 @@ from textual.widgets.option_list import Option
 from avatars import AuthorHeader, AuthorPost, Avatars, InboxList, author_heading
 from commands import OPEN
 from conversations import show_thread
-from delivery import MODES, approval_blocker, approve, publish
+from delivery import MODES, approval_blocker, approve, pending_draft, publish
 from dialogs import Action, Confirm, PromptEditor, clean
 from discussion import Prose, excerpt
 from media import Message
 from palette import AMBER, BLUE, BRIGHT, GREEN, LAVENDER, MUTED, RED, THEME
 from reader import READ_ERRORS, Reader
 from reader_data import github_discussion, saved_review
+from runner import refresh_now
 from state import (
     CONFIG,
     connect,
@@ -71,12 +73,14 @@ def pr_status(row):
         "draft",
         "posted",
         "sending",
+        "unverified",
         "failed",
     ):
         status, color = {
             "draft": ("◌  Draft", LAVENDER),
             "posted": ("✓  Posted", GREEN),
             "sending": ("◷  Sending", AMBER),
+            "unverified": ("?  Check GitHub", AMBER),
             "failed": ("!  Unsent", RED),
         }[row["delivery"]]
     if row["lifecycle"] != "OPEN":
@@ -207,10 +211,23 @@ def open_chat(run_id):
         db.close()
 
 
-def send_review(run_id, mode):
+def can_deliver(row, mode):
+    return bool(
+        row
+        and row["lifecycle"] == "OPEN"
+        and not row["draft"]
+        and row["status"] == "ready"
+        and (
+            row["delivery"] in ("private", "failed")
+            or (mode == "post" and row["delivery"] == "draft")
+        )
+    )
+
+
+def send_review(run_id, mode, draft=None):
     db = connect()
     try:
-        return publish(db, run_id, mode)
+        return publish(db, run_id, mode, draft)
     finally:
         db.close()
 
@@ -308,6 +325,7 @@ class Dashboard(App):
         ("3", "others", "Others"),
         ("l", "recent", "Last 4 days"),
         ("u", "fold", "Collapse or expand all"),
+        ("ctrl+r", "sync", "Refresh inbox"),
         ("r", "review", "Fresh review"),
         ("f", "followup", "Follow up"),
         ("t", "agent", "Agent"),
@@ -324,6 +342,7 @@ class Dashboard(App):
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
             yield Static(id="brand")
+            yield Action("↻ Refresh", id="sync", tooltip="Sync with GitHub  ·  Ctrl+R")
             yield Action("Prompt  E", id="prompt")
             yield Action("History  H", id="history")
             yield Action("Settings  M", id="mode")
@@ -475,6 +494,26 @@ class Dashboard(App):
             self.action_discussion()
         elif not self.screen.has_class("preview"):
             self.focus_pr()
+
+    @work()
+    async def action_sync(self):
+        button = self.query_one("#sync", Button)
+        if button.disabled:
+            return
+        button.disabled = True
+        button.label = "Syncing…"
+        try:
+            await asyncio.to_thread(refresh_now)
+            self.comment_cache.clear()
+            self.preview_key = None
+            self.version = None
+            self.notify("Inbox refreshed")
+        except (*READ_ERRORS, sqlite3.Error, TypeError) as exc:
+            self.notify("Refresh failed · " + clean(str(exc)), severity="error")
+        finally:
+            button.disabled = False
+            button.label = "↻ Refresh"
+            self.refresh_queue()
 
     def refresh_queue(self):
         if isinstance(self.screen, ModalScreen):
@@ -704,13 +743,7 @@ class Dashboard(App):
             action = button.id.removeprefix("small-")
             button.disabled = not row
             if action in ("draft", "post"):
-                button.disabled = (
-                    not row
-                    or row["lifecycle"] != "OPEN"
-                    or row["draft"]
-                    or row["status"] != "ready"
-                    or row["delivery"] not in ("private", "failed")
-                )
+                button.disabled = not can_deliver(row, action)
             if action == "approve":
                 reason = approval_blocker(row) if row else "Choose a PR"
                 button.disabled = bool(reason or row["number"] in self.approving)
@@ -784,8 +817,15 @@ class Dashboard(App):
         detail = Text()
         if row["delivery_error"]:
             detail.append(clean(row["delivery_error"]) + "\n", style=RED)
-        if row["delivery"] == "draft":
-            detail.append("Pending on GitHub · O to edit and submit\n", style=LAVENDER)
+        if row["delivery"] == "draft" and can_deliver(row, "post"):
+            detail.append(
+                "Pending on GitHub · P to preview and post · O to edit\n",
+                style=LAVENDER,
+            )
+        elif row["delivery"] == "unverified":
+            detail.append(
+                "Could not match this draft · O to check GitHub\n", style=AMBER
+            )
         if row["error"]:
             detail.append(clean(row["error"]) + "\n", style=RED)
         if row["report"]:
@@ -980,21 +1020,50 @@ class Dashboard(App):
             or row["draft"]
         ):
             return self.notify("Review the current commit first")
-        if row["delivery"] not in ("private", "failed"):
+        if not can_deliver(row, mode):
             return self.notify("Check the existing review on GitHub with O")
+        if row["delivery"] == "draft":
+            self.preview_draft(row)
+            return
+        self.show_delivery(row, mode)
+
+    @work(exclusive=True, group="preview-draft")
+    async def preview_draft(self, row):
+        self.notify("Checking pending review on GitHub…", timeout=2)
+        try:
+            draft = await asyncio.to_thread(pending_draft, row)
+        except READ_ERRORS as exc:
+            self.notify(clean(str(exc)), severity="error")
+            return
+        current = self.selected()
+        if (
+            not isinstance(self.screen, ModalScreen)
+            and current
+            and current["id"] == row["id"]
+            and can_deliver(current, "post")
+            and current["delivery"] == "draft"
+        ):
+            self.show_delivery(row, "post", draft)
+
+    def show_delivery(self, row, mode, draft=None):
         action = (
             "Create a pending GitHub review"
             if mode == "draft"
             else "Publish a GitHub comment review"
         )
+        if draft is not None:
+            action = "Post the pending GitHub review"
         title = f"{action} as @{CONFIG['login']}?"
-        preview = f"\n{row['repo']}#{row['number']} · {row['reviewed'][:8]}\n\n{clean(row['report'])}\n\n"
+        body = draft.preview() if draft is not None else row["report"]
+        preview = f"\n{row['repo']}#{row['number']} · {row['reviewed'][:8]}\n\n{clean(body)}\n\n"
 
         async def deliver(confirmed):
             if not confirmed:
                 return
             try:
-                result = await asyncio.to_thread(send_review, row["id"], mode)
+                result = await asyncio.to_thread(send_review, row["id"], mode, draft)
+                self.comment_cache.clear()
+                self.preview_key = None
                 self.notify(
                     "Pending review created" if result == "draft" else "Review posted"
                 )

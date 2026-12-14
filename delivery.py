@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+from dataclasses import dataclass
 
 from commands import run
 from sources import lookup
@@ -57,13 +58,16 @@ def prepare(result, cache, base, head):
     return report, payload
 
 
+def pages(endpoint):
+    for page in json.loads(run("gh", "api", endpoint, "--paginate", "--slurp")):
+        yield from page
+
+
 def my_reviews(endpoint):
-    pages = json.loads(run("gh", "api", endpoint, "--paginate", "--slurp"))
     login = CONFIG["login"].lower()
-    for page in pages:
-        for item in page:
-            if (item.get("user") or {}).get("login", "").lower() == login:
-                yield item
+    for item in pages(endpoint):
+        if (item.get("user") or {}).get("login", "").lower() == login:
+            yield item
 
 
 def submit(endpoint, payload):
@@ -124,48 +128,163 @@ def approve(repo, number, head):
         raise RuntimeError("Approval unconfirmed. Check GitHub before retrying.")
 
 
-def publish(db, run_id, mode):
-    if mode not in ("draft", "post"):
+def find_review(row, *, legacy_payload=None):
+    """Only bind an existing draft to its owner, PR and reviewed commit."""
+    if row["repo"] != CONFIG["repo"]:
+        raise ValueError("Outside the configured repository")
+    endpoint = f"repos/{row['repo']}/pulls/{row['number']}/reviews"
+    candidates = [r for r in my_reviews(endpoint) if r["commit_id"] == row["head"]]
+    if row["review_id"] is not None:
+        return next((r for r in candidates if r["id"] == row["review_id"]), None)
+    marker = f"<!-- herdr-reviews:{row['head']} -->"
+    matches = [r for r in candidates if marker in (r.get("body") or "")]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and legacy_payload:
+        return match_legacy_submission(endpoint, candidates, legacy_payload)
+    return None
+
+
+def refresh_drafts(db, *, include_history=False):
+    rows = db.execute(
+        """SELECT r.repo,r.number,r.head,r.id,d.payload,d.state,d.review_id
+        FROM runs r JOIN deliveries d ON d.run_id=r.id JOIN pulls p USING(repo,number)
+        WHERE d.state IN ('draft','unverified') AND p.lifecycle='OPEN'
+          AND (p.archived=0 OR ?)
+          AND r.id=(SELECT max(id) FROM runs WHERE repo=r.repo AND number=r.number)""",
+        (include_history,),
+    ).fetchall()
+    for row in rows:
+        review = find_review(row, legacy_payload=row["payload"])
+        if review is None:
+            state = "unverified"
+        elif review["state"] == "PENDING":
+            state = "draft"
+        else:
+            state = "posted"
+        with db:
+            db.execute(
+                """UPDATE deliveries SET state=?,review_id=coalesce(?,review_id),
+                   error=CASE WHEN state!=? THEN NULL ELSE error END
+                   WHERE run_id=? AND state=?""",
+                (
+                    state,
+                    review["id"] if review else None,
+                    state,
+                    row["id"],
+                    row["state"],
+                ),
+            )
+
+
+def match_legacy_submission(endpoint, candidates, payload):
+    # Older versions stored no review ID. Submitting on GitHub can erase the
+    # marker, so only recognize published reviews with the exact inline set.
+    expected = sorted(
+        (c["path"], c["body"]) for c in json.loads(payload).get("comments", [])
+    )
+    if not expected:
+        return None
+    for review in candidates:
+        if not review.get("submitted_at"):
+            continue
+        comments = pages(f"{endpoint}/{review['id']}/comments")
+        if sorted((c["path"], c["body"]) for c in comments) == expected:
+            return review
+    return None
+
+
+@dataclass(frozen=True)
+class Draft:
+    id: int
+    body: str
+    comments: tuple
+
+    def preview(self):
+        body = re.sub(r"<!-- herdr-reviews:[0-9a-f]+ -->", "", self.body).strip()
+        return "\n\n".join(
+            [body, *(f"{path}  ·  {text}" for _, path, _, text in self.comments)]
+        )
+
+
+def pending_draft(row):
+    review = find_review(row)
+    if not review or review["state"] != "PENDING":
+        raise ValueError(
+            "No matching pending review. Refresh the inbox and check GitHub."
+        )
+    endpoint = (
+        f"repos/{row['repo']}/pulls/{row['number']}/reviews/{review['id']}/comments"
+    )
+    comments = tuple(
+        (c["id"], c["path"], c.get("position"), c["body"]) for c in pages(endpoint)
+    )
+    return Draft(review["id"], review.get("body") or "", comments)
+
+
+def publish(db, run_id, mode, draft=None):
+    if mode not in ("draft", "post") or (draft is not None and mode != "post"):
         raise ValueError("Unsupported action")
     job = db.execute(
-        """SELECT r.*,d.payload FROM runs r JOIN deliveries d ON d.run_id=r.id
+        """SELECT r.*,d.payload,d.review_id,d.state FROM runs r JOIN deliveries d ON d.run_id=r.id
                     WHERE r.id=? AND r.status='ready'""",
         (run_id,),
     ).fetchone()
     if not job:
         raise ValueError("No completed review")
+    allowed = ("draft",) if draft is not None else ("private", "failed")
+    if job["state"] not in allowed:
+        raise ValueError("Already sent or in progress")
     with db:
         if not db.execute(
             """UPDATE deliveries SET state='sending',error=NULL
-            WHERE run_id=? AND state IN ('private','failed')""",
-            (run_id,),
+            WHERE run_id=? AND state=?""",
+            (run_id, job["state"]),
         ).rowcount:
             raise ValueError("Already sent or in progress")
-    state = "failed"
+    state = "draft" if draft is not None else "failed"
+    review_id = job["review_id"]
     error = None
     try:
         repo, num, head = job["repo"], job["number"], job["head"]
+        endpoint = f"repos/{repo}/pulls/{num}/reviews"
+        if draft is not None:
+            if pending_draft(job) != draft:
+                raise ValueError(
+                    "Draft changed. Preview the current draft before posting."
+                )
+            endpoint += f"/{draft.id}/events"
+            payload = {"event": "COMMENT"}
+            if draft.body:
+                payload["body"] = draft.body
+        else:
+            marker = f"<!-- herdr-reviews:{head} -->"
+            for item in my_reviews(endpoint):
+                if item["state"] == "PENDING":
+                    raise ValueError(
+                        "You have a pending review. Finish it on GitHub first."
+                    )
+                if marker in (item.get("body") or ""):
+                    raise ValueError("This commit was already posted.")
+            payload = json.loads(job["payload"])
+            if payload["commit_id"] != head:
+                raise ValueError("Review commit mismatch")
+            payload["body"] += "\n\n" + marker
+            if mode == "post":
+                payload["event"] = "COMMENT"
         pr = lookup(repo, num)
         if pr["state"] != "OPEN" or pr["isDraft"] or pr["headRefOid"] != head:
             raise ValueError(
                 "PR is closed, a draft or has changed. Review the latest commit first."
             )
-        endpoint = f"repos/{repo}/pulls/{num}/reviews"
-        marker = f"<!-- herdr-reviews:{head} -->"
-        for item in my_reviews(endpoint):
-            if item["state"] == "PENDING":
-                raise ValueError(
-                    "You have a pending review. Finish it on GitHub first."
-                )
-            if marker in (item.get("body") or ""):
-                raise ValueError("This commit was already posted.")
-        payload = json.loads(job["payload"])
-        if payload["commit_id"] != head:
-            raise ValueError("Review commit mismatch")
-        payload["body"] += "\n\n" + marker
-        if mode == "post":
-            payload["event"] = "COMMENT"
         response = submit(endpoint, payload)
+        if draft is not None and (
+            response.get("id") != draft.id
+            or response.get("commit_id") != head
+            or response.get("state") != "COMMENTED"
+        ):
+            raise RuntimeError("Submission unconfirmed. Refresh before retrying.")
+        review_id = response.get("id")
         state = {"PENDING": "draft", "COMMENTED": "posted"}[response["state"]]
     except (
         RuntimeError,
@@ -178,8 +297,8 @@ def publish(db, run_id, mode):
     finally:
         with db:
             db.execute(
-                "UPDATE deliveries SET state=?,error=? WHERE run_id=?",
-                (state, error, run_id),
+                "UPDATE deliveries SET state=?,error=?,review_id=? WHERE run_id=?",
+                (state, error, review_id, run_id),
             )
     if error:
         raise RuntimeError(error)
