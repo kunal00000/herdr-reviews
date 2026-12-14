@@ -1,6 +1,7 @@
 """The Reviews inbox inside Herdr."""
 
 import asyncio
+import json
 import sqlite3
 import subprocess
 import time
@@ -26,7 +27,14 @@ from textual.widgets.option_list import Option
 from avatars import AuthorHeader, AuthorPost, Avatars, InboxList, author_heading
 from commands import OPEN
 from conversations import show_thread
-from delivery import MODES, approval_blocker, approve, pending_draft, publish
+from delivery import (
+    MODES,
+    approval_blocker,
+    approve,
+    format_payload,
+    pending_draft,
+    publish,
+)
 from dialogs import Action, Confirm, PromptEditor, clean
 from discussion import Prose, excerpt
 from media import Message
@@ -392,13 +400,12 @@ class Dashboard(App):
                 "Review  R",
                 id="review",
                 classes="primary",
-                tooltip="Review the latest commit in a new Codex conversation",
+                tooltip="Start a private review in a new Codex conversation",
             )
             yield Action(
                 "Follow up  ↵",
                 id="followup",
                 classes="primary",
-                tooltip="Recheck prior findings and look for new issues in the same chat",
             )
             yield Action(
                 "Chat  T",
@@ -730,6 +737,7 @@ class Dashboard(App):
         followup = self.query_one("#followup", Button)
         followup.display = prior
         followup.disabled = active
+        followup.tooltip = f"Recheck prior findings and look for new issues · {MODES[self.settings['mode']]}"
         self.query_one("#agent", Button).disabled = (
             not row
             or row["lifecycle"] != "OPEN"
@@ -988,8 +996,8 @@ class Dashboard(App):
         preview = (
             "\nPrivate keeps feedback here. Auto-draft prepares a pending GitHub review. "
             f"Auto-post publishes comments immediately as @{CONFIG['login']}.\n\n"
-            "Manual reviews and reports without findings stay private. "
-            "Follow-ups check earlier findings and look for new issues."
+            "This includes follow-ups you start with Enter or F. "
+            "Fresh manual reviews and reports without findings stay private."
         )
 
         def change(settings):
@@ -1054,7 +1062,13 @@ class Dashboard(App):
         if draft is not None:
             action = "Post the pending GitHub review"
         title = f"{action} as @{CONFIG['login']}?"
-        body = draft.preview() if draft is not None else row["report"]
+        if draft is not None:
+            body = draft.preview()
+        else:
+            payload = self.db.execute(
+                "SELECT payload FROM deliveries WHERE run_id=?", (row["id"],)
+            ).fetchone()[0]
+            body = format_payload(json.loads(payload))
         preview = f"\n{row['repo']}#{row['number']} · {row['reviewed'][:8]}\n\n{clean(body)}\n\n"
 
         async def deliver(confirmed):
@@ -1232,7 +1246,8 @@ class Dashboard(App):
                     strategy,
                     prompt or default_prompt(),
                 )
-            self.notify("Checking the latest commit on GitHub")
+            mode = self.settings["mode"] if strategy == "follow" else "private"
+            self.notify(f"Checking the latest commit on GitHub · {MODES[mode]}")
 
     def action_archive(self):
         row = self.selected()

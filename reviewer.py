@@ -1,58 +1,19 @@
 """Review a pinned pair of commits and retain a publishable report."""
 
 import json
-import os
 import re
 import subprocess
 import time
-from pathlib import Path
 
 from websockets.exceptions import WebSocketException
 
 from commands import run
 from conversations import review_turn
 from delivery import prepare, publish
+from git_cache import fetch_commits, snapshot
+from reader_data import review_discussion
 from sources import assigned, lookup
-from state import CONFIG, STATE, connect
-
-
-def snapshot(repo, base, head):
-    cache = STATE / "git" / repo
-    if not (cache / "HEAD").exists():
-        run("git", "init", "--bare", cache)
-        local = CONFIG["local"].get(repo)
-        if local and Path(local).exists():
-            common = run(
-                "git",
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-                cwd=local,
-            )
-            (cache / "objects/info/alternates").write_text(common + "/objects\n")
-    fetch_commits(cache, repo, base, head)
-    merge_base = run("git", "merge-base", base, head, cwd=cache)
-    return cache, merge_base
-
-
-def fetch_commits(cache, repo, *commits):
-    # Fetch immutable object IDs. Never run hooks, builds or filters from the PR.
-    run(
-        "git",
-        "-c",
-        "credential.helper=",
-        "-c",
-        "credential.helper=!gh auth git-credential",
-        "fetch",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--no-auto-maintenance",
-        f"https://github.com/{repo}.git",
-        *commits,
-        cwd=cache,
-        timeout=420,
-        env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
-    )
+from state import STATE, connect
 
 
 def stack_revisions(row, cache):
@@ -158,6 +119,34 @@ def parse_report(text):
     return {"summary": summary, "findings": findings, "coverage": coverage}
 
 
+def filter_followup(result, threads):
+    """Keep prior findings in the local report, outside the GitHub payload."""
+    sections = re.split(r"(?im)^## Previous findings\b", result["summary"], maxsplit=1)
+    result["summary"] = sections[0].strip()
+    notes = [sections[1].strip()] if len(sections) > 1 else []
+    discussed = {
+        (t["path"], t["line"])
+        for t in threads
+        if t["kind"] == "Inline"
+        and t["side"] == "RIGHT"
+        and (t["resolved"] or len(t["messages"]) > 1)
+    }
+    new = []
+    for finding in result["findings"]:
+        location = (finding["path"], finding["line"])
+        if (
+            re.match(r"^[*_]*New[*_]*\s*[:.—–-]", finding["body"], re.IGNORECASE)
+            and location not in discussed
+        ):
+            new.append(finding)
+        else:
+            notes.append(
+                f"Kept private · `{location[0]}:{location[1]}` · {finding['body']}"
+            )
+    result["findings"] = new
+    result["previous"] = "\n\n".join(notes)
+
+
 def codex(db, row, cache, base):
     job = STATE / "reports" / str(row["id"])
     stack = ""
@@ -175,10 +164,49 @@ def codex(db, row, cache, base):
             stack = "Stack lookup failed. State this limitation and review the pinned PR independently."
     text = review_turn(db, row, cache, base, job, stack=stack)
     try:
-        return parse_report(text)
+        result = parse_report(text)
     except ValueError:
         # A human-readable answer remains useful, but never auto-publish unparsed text.
         return {"summary": text, "findings": [], "coverage": "", "unparsed": True}
+
+    if not row["parent_id"]:
+        return result
+    # Only a live tool call for this run can supply the discussion.
+    try:
+        with (job / "github.jsonl").open() as data:
+            status = json.loads(data.readline())
+            threads = [json.loads(line) for line in data]
+    except (OSError, ValueError):
+        status, threads = {}, []
+    filter_followup(result, threads)
+    if (
+        status.get("headRefOid") != row["head"]
+        or status.get("baseRefOid") != row["base"]
+    ):
+        result["hold"] = (
+            "Private · No live GitHub check for this revision. Follow up again."
+        )
+        return result
+    if not result["findings"]:
+        return result
+    if any(t["resolved"] is None for t in threads if t["kind"] == "Inline"):
+        result["hold"] = "Private · Could not verify thread resolution on GitHub."
+        return result
+    try:
+        if threads != review_discussion(row["repo"], row["number"]):
+            result["hold"] = (
+                "Private · Discussion changed during review. Follow up again."
+            )
+    except (
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        subprocess.SubprocessError,
+    ):
+        result["hold"] = "Private · Could not recheck GitHub replies. Follow up again."
+    return result
 
 
 def review(run_id):
@@ -236,8 +264,8 @@ def review(run_id):
     with db:
         if report:
             db.execute(
-                "INSERT INTO deliveries(run_id,payload) VALUES(?,?)",
-                (run_id, json.dumps(payload)),
+                "INSERT INTO deliveries(run_id,payload,error) VALUES(?,?,?)",
+                (run_id, json.dumps(payload), result.get("hold")),
             )
         db.execute(
             """UPDATE runs SET status=?,updated=?,report=?,error=?
@@ -253,8 +281,10 @@ def review(run_id):
         mode
         and mode["value"] in ("draft", "post")
         and mode["updated"] < row["requested"]
-        and row["source"] != "Manual"
+        and (row["source"] != "Manual" or row["parent_id"] is not None)
+        and not pr["isDraft"]
         and result["findings"]
+        and not result.get("hold")
         and not error
     ):
         print(publish(db, run_id, mode["value"]), flush=True)

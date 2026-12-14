@@ -1,8 +1,10 @@
 """Run intake, review jobs and the Codex server for the lifetime of the inbox."""
 
+import json
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -33,9 +35,18 @@ def codex_server():
         )
     # Only the inbox holding the plugin lock may replace a stale socket.
     SOCKET.unlink(missing_ok=True)
+    tool = Path(__file__).with_name("review_tools.py")
+    args = [str(tool), CONFIG["repo"], CONFIG["login"], str(STATE)]
+    mcp = (
+        "mcp_servers.reviews={command="
+        + json.dumps(sys.executable)
+        + ",args="
+        + json.dumps(args)
+        + ",tool_timeout_sec=180}"
+    )
     with (STATE / "codex.log").open("w") as log:
         server = subprocess.Popen(
-            ["codex", "app-server", "--listen", f"unix://{SOCKET}"],
+            ["codex", "app-server", "-c", mcp, "--listen", f"unix://{SOCKET}"],
             env=dict(os.environ, CODEX_HOME=str(HOME)),
             process_group=0,
             stdin=subprocess.DEVNULL,

@@ -771,6 +771,9 @@ def test_review_shows_full_prompt_without_pr_description(
     assert turn.kwargs["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
     revisions = turn.kwargs["additionalContext"]["review"]["value"]
     assert pr["headRefOid"] in revisions and "BASE is base" in revisions
+    assert "call inspect_pr" in text
+    assert f"inspect_pr with run_id={row['id']}" in revisions
+    assert ("Respect explanations of intended behavior" in text) == follow
     assert pr["headRefOid"] not in text
     assert ("read the full stack first" in text) == bool(stack)
     assert ("#48 on #47" in revisions) == bool(stack)
@@ -922,9 +925,13 @@ def test_github_conversation_preserves_threads_and_paginates(monkeypatch):
                 ]
             )
         if "/issues/" in args[2]:
-            return json.dumps([[{"body": "hello", "user": {"login": "author"}}]])
+            return json.dumps(
+                [[{"id": 14, "body": "hello", "user": {"login": "author"}}]]
+            )
         if "/reviews" in args[2]:
-            return json.dumps([[{"state": "APPROVED", "user": {"login": "reviewer"}}]])
+            return json.dumps(
+                [[{"id": 15, "state": "APPROVED", "user": {"login": "reviewer"}}]]
+            )
         return json.dumps(
             [
                 [first, dict(first, id=12, line=None, original_line=44)],
@@ -940,6 +947,10 @@ def test_github_conversation_preserves_threads_and_paginates(monkeypatch):
     assert threads[0].resolved is True
     assert any("Outdated" in item.title and item.line is None for item in threads)
     assert any("Approved" in item.title for item in threads)
+    data = reader_data.review_discussion(REPO, 47)
+    assert data[0]["resolved"] and data[0]["side"] == "LEFT"
+    assert [m["body"] for m in data[0]["messages"]] == ["first", "reply"]
+    assert {t["kind"] for t in data} == {"Inline", "Comment", "Approved"}
 
 
 def test_reader_jump_inline_thread_and_revision_progress(db, monkeypatch):
@@ -2189,7 +2200,9 @@ def test_stack_lookup_failure_keeps_review_available(monkeypatch):
 
     monkeypatch.setattr(reviewer, "stack_revisions", unavailable)
     monkeypatch.setattr(reviewer, "review_turn", lambda *args, stack: stack)
-    result = reviewer.codex(None, {"id": 1, "turn_id": None}, "cache", "base")
+    result = reviewer.codex(
+        None, {"id": 1, "turn_id": None, "parent_id": None}, "cache", "base"
+    )
     assert "Stack lookup failed" in result["summary"]
 
 
@@ -2211,3 +2224,146 @@ def test_refresh_checks_history_and_restores_reopened_pull(db, monkeypatch):
         "another",
         "d" * 40,
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "key", "discussion", "expected"),
+    [
+        ("post", "enter", "stable", "posted"),
+        ("post", "f", "stable", "posted"),
+        ("draft", "enter", "stable", "draft"),
+        ("private", "enter", "stable", "private"),
+        ("post", "r", "stable", "private"),
+        ("post", "f", "skipped", "private"),
+        ("post", "f", "new reply", "private"),
+        ("post", "f", "unavailable", "private"),
+        ("post", "f", "no metadata", "private"),
+        ("post", "f", "old only", "private"),
+    ],
+)
+def test_manual_review_delivery_with_previous_chat(
+    db, monkeypatch, mode, key, discussion, expected
+):
+    import delivery
+    import review_tools
+
+    ready(db)
+    with db:
+        db.execute("UPDATE runs SET thread_id='first'")
+        db.execute("UPDATE deliveries SET state='posted'")
+    state.health(db, "mode", mode)
+    pr = dict(pull(), headRefOid="c" * 40)
+    for module in (sources, reviewer, delivery, review_tools):
+        monkeypatch.setattr(module, "lookup", lambda *_: pr)
+    monkeypatch.setattr(reviewer, "snapshot", lambda *_: ("cache", "base"))
+    monkeypatch.setattr(reviewer, "stack_revisions", lambda *_: "")
+    monkeypatch.setattr(reviewer, "STATE", state.STATE)
+    monkeypatch.setattr(review_tools, "STATE", state.STATE)
+    thread = {
+        "kind": "Inline",
+        "path": "app.py",
+        "line": 3,
+        "side": "RIGHT",
+        "messages": [{"body": "Old issue"}, {"body": "Expected behavior"}],
+        "resolved": None if discussion == "no metadata" else False,
+    }
+    monkeypatch.setattr(review_tools, "review_discussion", lambda *_: [thread])
+
+    def recheck(*args):
+        if discussion == "unavailable":
+            raise RuntimeError("offline")
+        if discussion == "new reply":
+            return [
+                dict(thread, messages=[*thread["messages"], {"body": "Another reply"}])
+            ]
+        return [thread]
+
+    monkeypatch.setattr(reviewer, "review_discussion", recheck)
+
+    def turn(db, row, cache, base, job, **kwargs):
+        if discussion != "skipped":
+            response = json.loads(review_tools.inspect_pr(row["id"]))
+            assert response["status"]["matches_review_head"]
+            assert "body" not in response["status"]
+            assert response["read_all_lines"] == str(job / "github.jsonl")
+            assert "Expected behavior" in (job / "github.jsonl").read_text()
+        text = """Change summary
+## Previous findings
+Intentional per developer.
+## Findings
+### [P1] `app.py:3`
+New: duplicate on an answered line
+### [P1] `app.py:9`
+**Still open — prior finding**
+"""
+        if discussion != "old only":
+            text += "### [P2] `app.py:7`\nNew: regression\n"
+        return text + "## Coverage\nStatic checks."
+
+    monkeypatch.setattr(reviewer, "review_turn", turn)
+    monkeypatch.setattr(delivery, "run", lambda *args, **kwargs: "@@ -0,0 +1,10 @@")
+    monkeypatch.setattr(delivery, "my_reviews", lambda _: [])
+    writes = []
+
+    def submit(endpoint, payload):
+        writes.append(payload)
+        return {"id": 42, "state": "COMMENTED" if payload.get("event") else "PENDING"}
+
+    monkeypatch.setattr(delivery, "submit", submit)
+
+    async def start():
+        app = dashboard.Dashboard()
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.press(key)
+
+    asyncio.run(start())
+    sources.resolve(db)
+    with db:
+        db.execute("UPDATE runs SET status='starting' WHERE status='queued'")
+    reviewer.review(2)
+    row = state.inbox(db)[0]
+    assert row["id"] == 2 and row["parent_id"] == (None if key == "r" else 1)
+    assert row["delivery"] == expected
+    assert "Intentional per developer" in row["report"]
+    if discussion in ("skipped", "new reply", "unavailable", "no metadata"):
+        assert row["delivery_error"].startswith("Private")
+    if expected == "private":
+        assert not writes
+    else:
+        assert len(writes) == 1
+        assert [c["line"] for c in writes[0]["comments"]] == [7]
+        assert "Intentional per developer" not in writes[0]["body"]
+        assert "prior finding" not in str(writes[0])
+        assert writes[0]["commit_id"] == pr["headRefOid"]
+        assert writes[0].get("event") == ("COMMENT" if mode == "post" else None)
+
+
+def test_repeat_of_already_posted_commit_blocks_duplicate_without_marker(
+    db, monkeypatch
+):
+    import delivery
+
+    ready(db)
+    with db:
+        db.execute("UPDATE deliveries SET state='posted'")
+        db.execute("UPDATE runs SET thread_id='first'")
+        state.record(
+            db,
+            pull(),
+            "Manual",
+            time.time(),
+            schedule=True,
+            manual=True,
+            strategy="follow",
+        )
+        db.execute("UPDATE runs SET status='ready' WHERE id=2")
+        db.execute(
+            "INSERT INTO deliveries(run_id,payload) SELECT 2,payload FROM deliveries WHERE run_id=1"
+        )
+    monkeypatch.setattr(
+        delivery, "my_reviews", lambda _: [{"state": "COMMENTED", "body": ""}]
+    )
+    monkeypatch.setattr(delivery, "lookup", lambda *_: pull())
+    monkeypatch.setattr(delivery, "submit", lambda *_: pytest.fail("duplicate post"))
+    with pytest.raises(RuntimeError, match="already posted"):
+        delivery.publish(db, 2, "post")

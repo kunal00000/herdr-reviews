@@ -94,7 +94,7 @@ class PromptEditor(ModalScreen):
                 highlight_cursor_line=False,
             )
             yield Static(
-                "Save default applies to future reviews. Run once uses this text only for the selected PR. Read-only rules, follow-up checks and report formatting are added automatically.",
+                "Save default applies to future reviews. Run once and Fresh once stay private. Follow up once uses your delivery setting.",
                 id="hint",
             )
             yield Static(
@@ -307,7 +307,10 @@ class Confirm(ModalScreen):
                         + "  ▾  6",
                         id="model",
                     )
-                    yield Static("Send future automatic reviews to", classes="caption")
+                    yield Static(
+                        "Delivery for incoming requests and follow-ups",
+                        classes="caption",
+                    )
                     with Horizontal(classes="bar"):
                         for key, label in MODES.items():
                             yield Action(label, id=key, classes="option")

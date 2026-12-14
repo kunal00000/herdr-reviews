@@ -47,15 +47,26 @@ def prepare(result, cache, base, head):
         else:
             summary.append(f"`{path}:{line}` · {body}")
     if not result["findings"] and not result.get("unparsed"):
-        summary.append("No actionable findings.")
+        summary.append(
+            "No new actionable findings."
+            if "previous" in result
+            else "No actionable findings."
+        )
     summary.extend([result["coverage"], "_Reviewed with Codex._"])
     payload = {"commit_id": head, "body": "\n\n".join(summary)}
     if comments:
         payload["comments"] = comments
-    report = payload["body"] + "".join(
-        f"\n\n{c['path']}:{c['line']}  ·  {c['body']}" for c in comments
-    )
+    report = format_payload(payload)
+    if result.get("previous"):
+        report += "\n\n## Previous findings · private\n\n" + result["previous"]
     return report, payload
+
+
+def format_payload(payload):
+    return payload["body"] + "".join(
+        f"\n\n{c['path']}:{c['line']}  ·  {c['body']}"
+        for c in payload.get("comments", [])
+    )
 
 
 def pages(endpoint):
@@ -258,6 +269,13 @@ def publish(db, run_id, mode, draft=None):
             if draft.body:
                 payload["body"] = draft.body
         else:
+            # Submitting a draft on GitHub can strip its marker.
+            if db.execute(
+                """SELECT 1 FROM runs r JOIN deliveries d ON d.run_id=r.id
+                   WHERE r.repo=? AND r.number=? AND r.head=? AND d.state='posted'""",
+                (repo, num, head),
+            ).fetchone():
+                raise ValueError("This commit was already posted.")
             marker = f"<!-- herdr-reviews:{head} -->"
             for item in my_reviews(endpoint):
                 if item["state"] == "PENDING":

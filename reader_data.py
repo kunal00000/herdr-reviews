@@ -11,7 +11,7 @@ from pathlib import Path
 from rich.cells import cell_len
 
 from commands import run
-from reviewer import snapshot
+from git_cache import snapshot
 
 ASSET = re.compile(r"https://github\.com/user-attachments/assets/([0-9a-fA-F-]{36})")
 
@@ -146,7 +146,7 @@ def local_date(value):
     return date.strftime("%d %b  %H:%M" if date.year == now.year else "%d %b %Y")
 
 
-def github_discussion(repo, number):
+def github_threads(repo, number):
     endpoints = [
         f"{repo}/pulls/{number}/comments",
         f"{repo}/issues/{number}/comments",
@@ -170,16 +170,49 @@ def github_discussion(repo, number):
         if item.get("body") or state != "Commented":
             conversations.append((item, state, [item]))
 
-    def timestamp(item):
-        return item.get("created_at") or item.get("submitted_at") or ""
-
-    def author(item):
-        return "@" + (item.get("user") or {}).get("login", "unknown")
-
-    result = []
     for root, kind, items in conversations:
         items.sort(key=timestamp)
         state = metadata.get(root.get("id"), {}) if kind == "Inline" else {}
+        yield root, kind, items, state
+
+
+def timestamp(item):
+    return item.get("created_at") or item.get("submitted_at") or ""
+
+
+def author(item):
+    return "@" + (item.get("user") or {}).get("login", "unknown")
+
+
+def review_discussion(repo, number):
+    """Stable, complete thread data for offline follow-ups, without UI labels."""
+    threads = []
+    for root, kind, items, state in github_threads(repo, number):
+        thread = {"kind": kind, "id": root["id"]}
+        if kind == "Inline":
+            thread.update(
+                path=root["path"],
+                line=root.get("line"),
+                original_line=root.get("original_line"),
+                side=root.get("side"),
+                resolved=state.get("isResolved"),
+                outdated=state.get("isOutdated"),
+            )
+        thread["messages"] = [
+            {
+                "author": author(item),
+                "at": timestamp(item),
+                "body": item.get("body") or "",
+            }
+            for item in items
+        ]
+        threads.append(thread)
+    return threads
+
+
+def github_discussion(repo, number):
+    result = []
+    for root, kind, items, state in github_threads(repo, number):
         line = root.get("line")
         outdated = bool(
             state.get("isOutdated") or (not line and root.get("original_line"))

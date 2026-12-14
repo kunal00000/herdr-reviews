@@ -49,14 +49,14 @@ The list opens at full width. Click a PR, use ↑ or ↓ to change rows, or pres
 
 | Key | Action |
 | --- | --- |
-| Enter | Start a private review from the list, sidebar, diff or comments. Follow up in the last completed Codex thread when available. Otherwise start fresh. |
+| Enter | Follow up in the last completed Codex thread using your delivery setting. With no previous thread, start a private review. |
 | 1 / 2 / 3 | Show **All**, **Mine** or **Others**. |
 | L | Toggle **Last 4d** in the inbox. |
 | C / V | Open the PR activity timeline or the file diff. |
 | G | Preview a manual approval for the displayed commit. Click Approve or press Y to confirm. Press ← to cancel. |
 | U | Collapse all authors, or expand all if any are collapsed. Press ← to clear a filter. |
 | E | Edit your default review prompt or ask Codex to suggest a prompt for the selected PR. |
-| R | **Review** or **Fresh review** starts an independent Codex conversation on the latest commit. |
+| R | **Review** or **Fresh review** starts a private, independent Codex conversation on the latest commit. |
 | F | **Follow up** opens the previous conversation, checks each old finding for a fix and reviews the full current diff for new issues. Available after a completed review. |
 | T | **Chat** opens the live Codex tab or reopens the saved thread. Type to steer the review or ask questions after it finishes. Use Herdr's Reviews tab to return. The left arrow inside Codex edits text normally. |
 | Ctrl+R | **Refresh** syncs requests, PR details, merge status and pending reviews with GitHub, including history. |
@@ -68,7 +68,11 @@ The list opens at full width. Click a PR, use ↑ or ↓ to change rows, or pres
 
 For stacked changes, fresh and follow-up reviews use the full chain of open parent and dependent PRs in the same repository. Reviews matches branches and commits, fetches their revisions for offline inspection and scopes findings to the selected PR. The prompt contains no PR descriptions. If stack lookup fails, Codex is asked to note that limitation.
 
-Manual runs stay private. Automatic delivery defaults to private. Follow-up reports include the status of previous findings. Only current issues get inline comments. Chat after a review never changes the saved report or initiates publishing. Reports with no findings stay private under either automatic delivery mode. GitHub actions use the reviewed head SHA and check the latest head, PR state, existing pending reviews and previous submissions. Post rechecks the draft against your preview before submitting. Use GitHub to finish a draft that Reviews cannot match. Findings are attached to added lines when possible. Other findings go in the review body. Automatic reviews never approve, request changes, merge or reply on Slack.
+The prompt asks Codex to call the read-only `inspect_pr` tool on every review. It checks live GitHub status and retrieves every page of reviews, inline replies and general comments, including resolved and outdated threads. The tool writes the discussion to the run's private directory so Codex can read long threads in full. The PR description stays out of the prompt and the discussion file.
+
+On follow-ups, Codex checks prior findings against the latest explanations and code. The previous findings section stays in the local report. Only issues explicitly marked new qualify for delivery. Findings on the same right-side line as a resolved thread or one with replies stay local too. If the live check is missing, the revisions differ, thread state is unavailable or the discussion changes during review, the report stays private. Use Follow up to check again.
+
+Delivery defaults to Private. Auto-draft and Auto-post apply to incoming review requests and to follow-ups you start yourself, including Enter and F. Fresh manual reviews stay private. Chat after a review never changes the saved report or initiates publishing. Reports with no findings stay private under either automatic delivery mode. GitHub actions use the reviewed head SHA and check the latest head, PR state, existing pending reviews and previous submissions. Post rechecks the draft against your preview before submitting. Use GitHub to finish a draft that Reviews cannot match. Findings are attached to added lines when possible. Other findings go in the review body. Automatic reviews never approve, request changes, merge or reply on Slack.
 
 **Approve** is available from the inbox and reader. It sends only an approval for the commit shown in the confirmation. It leaves saved comments private and never merges the PR. It checks GitHub again before submitting and stops on changed commits, closed PRs, drafts, your own PRs, pending reviews or duplicate approvals. Finish pending reviews first.
 
@@ -101,7 +105,7 @@ The [default prompt](default-review.md) starts with the intent of the change, ch
 Select a PR and click **Prompt**. Edit the text directly. The arrow keys move the cursor in this editor. Use **Back** or Esc to discard changes.
 
 - **Suggest** (Ctrl+G) asks Codex for a draft using the current text, PR title and the first 60 changed filenames, statuses and line counts. Review or undo the suggestion before using it. Suggesting never queues a review or saves a new default.
-- **Run once**, **Fresh once** or **Follow up once** starts a private manual review with the edited prompt. Your saved default stays unchanged.
+- **Run once** and **Fresh once** start a private review. **Follow up once** uses your delivery setting. All three use the edited prompt without changing your saved default.
 - **Save default** (Ctrl+S) applies the current text to future manual and automatic reviews. Queued reviews keep their original instructions. **Saved** reloads your preference. **Built-in** loads [the original criteria](default-review.md). Save after choosing Built-in to reset your preference.
 - Custom defaults live in `review-prompt.md` under the active profile’s state directory. The runner supplies the repo and commit range, fixed read-only rules, follow-up comparison instructions and Markdown headings for GitHub comments.
 
@@ -118,7 +122,7 @@ Select a PR and click **Prompt**. Edit the text directly. The arrow keys move th
 
 The host must be running and connected. GitHub catches up with still-open assignments. The optional Slack listener reconnects and replays locally received files. DMs sent during downtime may be missed. Composio temporarily writes events to a private spool. Reviews removes processed payloads and stores matching event keys, PR identifiers and timestamps. DM text stays out of the Codex prompt.
 
-Herdr provides the plugin configuration and state directories. The state directory contains a lock and a private Unix socket. Each profile stores its SQLite database, Git objects, reports, custom prompt, Codex home, server log and temporary events there. The private Codex home links to the existing CLI login. Reviews sends code to your configured Codex model and uses your GitHub credentials for GitHub actions. Only enable automatic posting if you want findings published under your account.
+Herdr provides the plugin configuration and state directories. The state directory contains a lock and a private Unix socket. Each profile stores its SQLite database, Git objects, reports, custom prompt, Codex home, server log and temporary events there. The private Codex home links to the existing CLI login. Reviews sends code and GitHub discussions to your configured Codex model and uses your GitHub credentials for GitHub actions. Only enable automatic posting if you want findings published under your account.
 
 ## Extend the plugin
 
