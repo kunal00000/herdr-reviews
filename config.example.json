@@ -1,0 +1,11 @@
+{
+  "repo": "example/project",
+  "login": "your-github-login",
+  "local": {},
+  "limit": 2,
+  "slack": {
+    "userId": "YOUR_SLACK_USER_ID",
+    "teamId": "YOUR_SLACK_WORKSPACE_ID",
+    "accountId": "YOUR_COMPOSIO_SLACK_ACCOUNT_ID"
+  }
+}
