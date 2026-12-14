@@ -1244,7 +1244,7 @@ class Dashboard(App):
                     "Manual",
                     time.time(),
                     strategy,
-                    prompt or default_prompt(),
+                    prompt if strategy == "follow" else prompt or default_prompt(),
                 )
             mode = self.settings["mode"] if strategy == "follow" else "private"
             self.notify(f"Checking the latest commit on GitHub · {MODES[mode]}")

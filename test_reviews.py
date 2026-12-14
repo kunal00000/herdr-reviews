@@ -727,7 +727,7 @@ def test_author_groups_use_github_update_date_and_keep_selection(db):
 
 @pytest.mark.parametrize("follow", [True, False])
 @pytest.mark.parametrize("custom", [None, "Check queue retries in detail."])
-def test_review_shows_full_prompt_without_pr_description(
+def test_review_prompt_and_background_checks_without_pr_description(
     db, monkeypatch, tmp_path, follow, custom
 ):
     from unittest.mock import MagicMock
@@ -758,24 +758,31 @@ def test_review_shows_full_prompt_without_pr_description(
     assert turn.args == ("turn/start",)
     assert turn.kwargs.get("model") == ("chosen-model" if follow else None)
     text = turn.kwargs["input"][0]["text"]
-    if custom:
-        opening = "Follow up on PR #47." if follow else "Review PR #47."
-        assert text.startswith(opening + "\n\n" + custom)
+    revisions = turn.kwargs["additionalContext"]["review"]["value"]
+    if follow:
+        expected = (
+            custom
+            or "Can you review this again now? The author has pushed changes. "
+            "Check the latest replies. Flag new issues and anything from the last review that’s still unfixed or out of line with the PR’s intent."
+        )
+        assert text == expected and "#47" not in text
+    elif custom:
+        assert text.startswith("Review PR #47.\n\n" + custom)
     else:
-        assert text.startswith("Review the PR #47 holistically and adversarially,")
         assert text.startswith(state.BUILTIN_PROMPT.replace("#{number}", "#47"))
+    checks = revisions if follow else text
     assert "This later edit" not in text
-    assert "## Findings" in text and "## Coverage" in text
-    assert ("Verify each previous finding" in text) == follow
+    assert "## Findings" in checks and "## Coverage" in checks
+    assert ("Verify each previous finding" in checks) == follow
+    assert ("Lead Previous findings with any still-open issues" in checks) == follow
     assert turn.kwargs["cwd"] == str(tmp_path)
     assert turn.kwargs["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
-    revisions = turn.kwargs["additionalContext"]["review"]["value"]
     assert pr["headRefOid"] in revisions and "BASE is base" in revisions
-    assert "call inspect_pr" in text
+    assert "call inspect_pr" in checks
     assert f"inspect_pr with run_id={row['id']}" in revisions
-    assert ("Respect explanations of intended behavior" in text) == follow
+    assert ("Respect explanations of intended behavior" in checks) == follow
     assert pr["headRefOid"] not in text
-    assert ("read the full stack first" in text) == bool(stack)
+    assert ("read the full stack first" in checks) == bool(stack)
     assert ("#48 on #47" in revisions) == bool(stack)
     assert "#48" not in text
     calls = str(rpc.call.call_args_list)
@@ -1336,6 +1343,14 @@ def test_enter_uses_latest_completed_conversation(db, monkeypatch, completed, vi
                 "SELECT strategy FROM requests WHERE source='Manual'"
             ).fetchall()
             assert [r[0] for r in requests] == ["follow" if completed else "fresh"]
+            if completed:
+                monkeypatch.setattr(sources, "lookup", lambda *_: pull())
+                sources.resolve(db)
+                prompt = db.execute(
+                    "SELECT prompt FROM runs WHERE parent_id=1"
+                ).fetchone()[0]
+                assert "pushed changes" not in prompt
+                assert "Check the latest replies" in prompt
 
     asyncio.run(check())
 

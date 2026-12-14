@@ -100,13 +100,13 @@ The dashboard uses a charcoal palette based on VS Code Dark Modern. At startup i
 
 ## Review prompts
 
-The [default prompt](default-review.md) starts with the intent of the change, checks behavior against intent, then looks for a simpler implementation. It asks for prioritized comments with concrete scenarios, impact and fixes. The chat opens with the PR number and the full review prompt selected when the review was queued. The runner supplies the pinned commits separately. It leaves the PR description out of both the agent input and the review directory. Follow-ups refer to the conversation history without copying earlier reports into the prompt.
+The [default prompt](default-review.md) starts with the intent of the change, checks behavior against intent, then looks for a simpler implementation. It asks for prioritized comments with concrete scenarios, impact and fixes. Fresh reviews open with the PR number and the full prompt selected when the review was queued. Follow-ups use a short request in the existing chat and mention a push only when the head changed. Live GitHub checks, stack context and report formatting apply in the background. The runner supplies the pinned commits separately. It leaves the PR description out of both the agent input and the review directory. Follow-ups refer to the conversation history without copying earlier reports into the prompt.
 
 Select a PR and click **Prompt**. Edit the text directly. The arrow keys move the cursor in this editor. Use **Back** or Esc to discard changes.
 
 - **Suggest** (Ctrl+G) asks Codex for a draft using the current text, PR title and the first 60 changed filenames, statuses and line counts. Review or undo the suggestion before using it. Suggesting never queues a review or saves a new default.
 - **Run once** and **Fresh once** start a private review. **Follow up once** uses your delivery setting. All three use the edited prompt without changing your saved default.
-- **Save default** (Ctrl+S) applies the current text to future manual and automatic reviews. Queued reviews keep their original instructions. **Saved** reloads your preference. **Built-in** loads [the original criteria](default-review.md). Save after choosing Built-in to reset your preference.
+- **Save default** (Ctrl+S) applies the current text to future fresh reviews, manual and automatic. Queued reviews keep their original instructions. **Saved** reloads your preference. **Built-in** loads [the original criteria](default-review.md). Save after choosing Built-in to reset your preference.
 - Custom defaults live in `review-prompt.md` under the active profile’s state directory. The runner supplies the repo and commit range, fixed read-only rules, follow-up comparison instructions and Markdown headings for GitHub comments.
 
 ## Requests

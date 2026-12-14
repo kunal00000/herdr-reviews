@@ -176,10 +176,16 @@ def record(
     parent = None
     if strategy == "follow":
         parent = db.execute(
-            """SELECT id,thread_id FROM runs WHERE repo=? AND number=? AND
+            """SELECT id,thread_id,head FROM runs WHERE repo=? AND number=? AND
             status='ready' AND thread_id IS NOT NULL ORDER BY id DESC LIMIT 1""",
             key,
         ).fetchone()
+    if parent and not prompt:
+        changed = " The author has pushed changes." if parent["head"] != head else ""
+        prompt = (
+            f"Can you review this again now?{changed} "
+            "Check the latest replies. Flag new issues and anything from the last review that’s still unfixed or out of line with the PR’s intent."
+        )
     db.execute(
         """INSERT INTO runs(repo,number,head,base,status,updated,source,requested,parent_id,thread_id,prompt,model)
         VALUES(?,?,?,?,'queued',?,?,?,?,?,?,(SELECT value FROM health WHERE name='model'))""",
